@@ -11,6 +11,34 @@ import ScreenCaptureKit
 import CoreMedia
 import Foundation
 
+// MARK: - Diagnostic File Logger
+final class AudioLogger {
+    static let shared = AudioLogger()
+    private let queue = DispatchQueue(label: "es.mrmo.mraudiometers.logger", qos: .utility)
+    private let df: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "HH:mm:ss.SSS"; return f
+    }()
+    let path: String = {
+        let dir = "\(NSHomeDirectory())/Desktop/PixelProCam"
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        return "\(dir)/mraudiometers_debug.log"
+    }()
+    private init() {
+        let hdr = "=== Mr. Audio Meters v2.7 Started at \(Date()) ===\n"
+        try? hdr.write(toFile: path, atomically: true, encoding: .utf8)
+    }
+    func log(_ cat: String, _ msg: String) {
+        let line = "[\(df.string(from: Date()))] [\(cat)] \(msg)\n"
+        queue.async {
+            if let h = FileHandle(forWritingAtPath: self.path) {
+                h.seekToEndOfFile()
+                if let d = line.data(using: .utf8) { h.write(d) }
+                try? h.close()
+            }
+        }
+    }
+}
+
 // MARK: - Launch at Login Helper (~/Library/LaunchAgents)
 final class LaunchAgentManager {
     static let label = "es.mrmo.MrAudioMeters"
@@ -355,12 +383,25 @@ final class OBSWebSocketBridge: NSObject {
                 if let rode = inputs.first(where: { ($0["inputName"] as? String)?.localizedCaseInsensitiveContains("RØDE") == true || ($0["inputName"] as? String)?.localizedCaseInsensitiveContains("NT1") == true }),
                    let name = rode["inputName"] as? String {
                     targetMicName = name
+                    sendReq("GetSourceFilterList", data: ["sourceName": targetMicName], id: "discover_filters")
+                    sendReq("GetInputAudioSyncOffset", data: ["inputName": targetMicName], id: "discover_sync")
                 } else if let anyAudio = inputs.first(where: { ($0["inputKind"] as? String)?.contains("coreaudio_input") == true }),
                           let name = anyAudio["inputName"] as? String {
                     targetMicName = name
+                    sendReq("GetSourceFilterList", data: ["sourceName": targetMicName], id: "discover_filters")
+                    sendReq("GetInputAudioSyncOffset", data: ["inputName": targetMicName], id: "discover_sync")
+                } else {
+                    targetMicName = "RØDE NT1 5th Gen"
+                    sendReq("CreateInput", data: [
+                        "sceneName": "Сцена",
+                        "inputName": targetMicName,
+                        "inputKind": "coreaudio_input_capture",
+                        "inputSettings": ["device_id": "default"],
+                        "sceneItemEnabled": true
+                    ], id: "auto_create_rode_obs")
                 }
+            } else if reqId == "auto_create_rode_obs" {
                 sendReq("GetSourceFilterList", data: ["sourceName": targetMicName], id: "discover_filters")
-                sendReq("GetInputAudioSyncOffset", data: ["inputName": targetMicName], id: "discover_sync")
             } else if reqId == "discover_filters", let filters = respData["filters"] as? [[String: Any]] {
                 if let rn = filters.first(where: { ($0["filterName"] as? String) == rnnoiseFilterName || ($0["filterKind"] as? String) == "noise_suppress_filter_v2" }) {
                     hasRnnoiseFilter = true
@@ -417,6 +458,144 @@ final class OBSWebSocketBridge: NSObject {
     func setObsMicMuted(_ muted: Bool) {
         guard isIdentified else { return }
         sendReq("SetInputMute", data: ["inputName": targetMicName, "inputMuted": muted], id: "obs_mute")
+    }
+}
+
+// MARK: - Bulletproof Hardware Microphone Capture (AVCaptureSession -> 32-bit Float PCM)
+final class MicAudioCaptureTap: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
+    private var session: AVCaptureSession?
+    private let sampleQueue = DispatchQueue(label: "es.mrmo.mic.capture", qos: .userInteractive)
+    var onAudioSamples: ((_ left: [Float], _ right: [Float], _ sampleRate: Double, _ channels: Int) -> Void)?
+    var onActiveDeviceResolved: ((_ name: String, _ uid: String) -> Void)?
+    var onError: ((String) -> Void)?
+
+    func start(preferredUID: String, preferRode: Bool) -> Bool {
+        stop()
+        let ds = AVCaptureDevice.DiscoverySession(deviceTypes: [.microphone, .external], mediaType: .audio, position: .unspecified)
+        let all = ds.devices
+        guard !all.isEmpty else {
+            AudioLogger.shared.log("MIC-ERR", "No AVCapture audio input devices found")
+            onError?("No audio input devices")
+            return false
+        }
+
+        let chosen: AVCaptureDevice
+        if preferRode, let rode = all.first(where: {
+            $0.localizedName.localizedCaseInsensitiveContains("NT1")
+            || $0.localizedName.localizedCaseInsensitiveContains("RØDE")
+            || $0.localizedName.localizedCaseInsensitiveContains("RODE")
+        }) {
+            chosen = rode
+        } else if let exact = all.first(where: { $0.uniqueID == preferredUID }) {
+            chosen = exact
+        } else if let rodeFallback = all.first(where: {
+            $0.localizedName.localizedCaseInsensitiveContains("NT1")
+            || $0.localizedName.localizedCaseInsensitiveContains("RØDE")
+            || $0.localizedName.localizedCaseInsensitiveContains("RODE")
+        }) {
+            chosen = rodeFallback
+        } else if let sysDef = AVCaptureDevice.default(for: .audio), all.contains(where: { $0.uniqueID == sysDef.uniqueID }) {
+            chosen = sysDef
+        } else {
+            chosen = all[0]
+        }
+
+        let sess = AVCaptureSession()
+        do {
+            let input = try AVCaptureDeviceInput(device: chosen)
+            guard sess.canAddInput(input) else {
+                AudioLogger.shared.log("MIC-ERR", "Cannot add AVCaptureDeviceInput for \(chosen.localizedName)")
+                return false
+            }
+            sess.addInput(input)
+
+            let output = AVCaptureAudioDataOutput()
+            output.audioSettings = [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVLinearPCMBitDepthKey: 32,
+                AVLinearPCMIsFloatKey: true,
+                AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsNonInterleaved: false
+            ]
+            output.setSampleBufferDelegate(self, queue: sampleQueue)
+            guard sess.canAddOutput(output) else {
+                AudioLogger.shared.log("MIC-ERR", "Cannot add AVCaptureAudioDataOutput for \(chosen.localizedName)")
+                return false
+            }
+            sess.addOutput(output)
+            self.session = sess
+            let resolvedName = chosen.localizedName
+            let resolvedUID = chosen.uniqueID
+            AudioLogger.shared.log("MIC", "Starting AVCaptureSession on '\(resolvedName)' (UID=\(resolvedUID))")
+            DispatchQueue.main.async { [weak self] in
+                self?.onActiveDeviceResolved?(resolvedName, resolvedUID)
+            }
+            sampleQueue.async {
+                sess.startRunning()
+            }
+            return true
+        } catch {
+            AudioLogger.shared.log("MIC-ERR", "AVCaptureDeviceInput failed: \(error.localizedDescription)")
+            onError?(error.localizedDescription)
+            return false
+        }
+    }
+
+    func stop() {
+        if let s = session {
+            session = nil
+            sampleQueue.async {
+                if s.isRunning { s.stopRunning() }
+            }
+        }
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard sampleBuffer.isValid,
+              let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc) else { return }
+        let asbd = asbdPtr.pointee
+        let numFrames = Int(CMSampleBufferGetNumSamples(sampleBuffer))
+        guard numFrames > 0 else { return }
+
+        var blockBuffer: CMBlockBuffer?
+        var ablSize = 0
+        CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer, bufferListSizeNeededOut: &ablSize, bufferListOut: nil, bufferListSize: 0,
+            blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, blockBufferOut: nil
+        )
+        guard ablSize > 0 else { return }
+        let ablRaw = UnsafeMutableRawPointer.allocate(byteCount: ablSize, alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { ablRaw.deallocate() }
+        let ablPtr = ablRaw.assumingMemoryBound(to: AudioBufferList.self)
+
+        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer, bufferListSizeNeededOut: nil, bufferListOut: ablPtr, bufferListSize: ablSize,
+            blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: &blockBuffer
+        )
+        guard status == noErr else { return }
+        let bufs = UnsafeMutableAudioBufferListPointer(ablPtr)
+        guard let firstBuf = bufs.first, let mData = firstBuf.mData else { return }
+        guard (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0 else { return }
+
+        let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        let ch = max(1, Int(asbd.mChannelsPerFrame))
+        var left = [Float](repeating: 0, count: numFrames)
+        var right = [Float](repeating: 0, count: numFrames)
+
+        if isNonInterleaved {
+            let pL = mData.assumingMemoryBound(to: Float.self)
+            let pR = (bufs.count >= 2 && bufs[1].mData != nil) ? bufs[1].mData!.assumingMemoryBound(to: Float.self) : pL
+            for i in 0..<numFrames { left[i] = pL[i]; right[i] = pR[i] }
+        } else {
+            let p = mData.assumingMemoryBound(to: Float.self)
+            for i in 0..<numFrames {
+                left[i] = p[i * ch]
+                right[i] = ch >= 2 ? p[i * ch + 1] : p[i * ch]
+            }
+        }
+        onAudioSamples?(left, right, asbd.mSampleRate > 0 ? asbd.mSampleRate : 48000, ch)
     }
 }
 
@@ -570,10 +749,14 @@ final class RodeNT1HardwareBridge {
     private static let aeTune2Knots: [Double]    = [0.28125, 0.28125, 0.28125, 0.28125, 0.289871, 0.307112, 0.3125, 0.3125, 0.329241, 0.351283, 0.391462, 0.449892, 0.531789, 0.623884, 0.722098, 0.862608, 1.0]
     private static let aeMixKnots: [Double]      = [0.0, 0.011076, 0.02316, 0.036145, 0.050174, 0.065432, 0.082154, 0.10065, 0.121344, 0.144827, 0.171973, 0.204136, 0.243604, 0.294699, 0.367273, 0.493861, 1.0]
 
-    private let ioQueue = DispatchQueue(label: "es.mrmo.rode.nt1.hid", qos: .userInitiated)
+    private var workerThread: Thread?
+    private var workerRunLoop: CFRunLoop?
+    private let loopReady = DispatchSemaphore(value: 0)
     private var manager: IOHIDManager?
     private var device: IOHIDDevice?
     private var inBuf = [UInt8](repeating: 0, count: 64)
+
+    var onHardwareHotplugChanged: ((Bool) -> Void)?
 
     private final class ReplyState {
         var expectedReportID: UInt8 = 0
@@ -591,45 +774,114 @@ final class RodeNT1HardwareBridge {
         }
     }
 
-    private func ensureConnectedOnQueue() -> Bool {
-        if device != nil { return true }
-        let mgr = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-        IOHIDManagerSetDeviceMatching(mgr, [kIOHIDVendorIDKey: Self.vendorID, kIOHIDProductIDKey: Self.productID] as CFDictionary)
-        guard IOHIDManagerOpen(mgr, IOOptionBits(kIOHIDOptionsTypeNone)) == kIOReturnSuccess else { return false }
-        guard let devs = IOHIDManagerCopyDevices(mgr) as? Set<IOHIDDevice>, let hid = devs.first else {
-            IOHIDManagerClose(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
-            return false
-        }
-        self.manager = mgr
-        self.device = hid
-        IOHIDDeviceRegisterInputReportCallback(hid, &inBuf, inBuf.count, Self.hidCallback, Unmanaged.passUnretained(replyState).toOpaque())
-        return true
+    private static let matchCallback: IOHIDDeviceCallback = { context, _, _, dev in
+        guard let ctx = context else { return }
+        let me = Unmanaged<RodeNT1HardwareBridge>.fromOpaque(ctx).takeUnretainedValue()
+        me.handleDeviceMatchedOnLoop(dev)
     }
 
-    private func disconnectOnQueue() {
-        if let mgr = manager { IOHIDManagerClose(mgr, IOOptionBits(kIOHIDOptionsTypeNone)) }
-        manager = nil; device = nil
+    private static let removeCallback: IOHIDDeviceCallback = { context, _, _, dev in
+        guard let ctx = context else { return }
+        let me = Unmanaged<RodeNT1HardwareBridge>.fromOpaque(ctx).takeUnretainedValue()
+        me.handleDeviceRemovedOnLoop(dev)
+    }
+
+    init() {
+        let t = Thread { [weak self] in
+            self?.runHIDLoop()
+        }
+        t.name = "es.mrmo.rode.hid.runloop"
+        t.qualityOfService = .userInitiated
+        workerThread = t
+        t.start()
+        _ = loopReady.wait(timeout: .now() + 1.0)
+    }
+
+    private func runHIDLoop() {
+        guard let rl = CFRunLoopGetCurrent() else {
+            loopReady.signal()
+            return
+        }
+        workerRunLoop = rl
+        let mgr = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+        IOHIDManagerSetDeviceMatching(mgr, [kIOHIDVendorIDKey: Self.vendorID, kIOHIDProductIDKey: Self.productID] as CFDictionary)
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        IOHIDManagerRegisterDeviceMatchingCallback(mgr, Self.matchCallback, selfPtr)
+        IOHIDManagerRegisterDeviceRemovalCallback(mgr, Self.removeCallback, selfPtr)
+        IOHIDManagerScheduleWithRunLoop(mgr, rl, CFRunLoopMode.defaultMode.rawValue)
+        _ = IOHIDManagerOpen(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
+        self.manager = mgr
+
+        if let devs = IOHIDManagerCopyDevices(mgr) as? Set<IOHIDDevice>, let first = devs.first {
+            handleDeviceMatchedOnLoop(first)
+        }
+        loopReady.signal()
+
+        while !Thread.current.isCancelled {
+            CFRunLoopRunInMode(.defaultMode, 0.5, true)
+        }
+    }
+
+    private func handleDeviceMatchedOnLoop(_ dev: IOHIDDevice) {
+        self.device = dev
+        IOHIDDeviceRegisterInputReportCallback(dev, &inBuf, inBuf.count, Self.hidCallback, Unmanaged.passUnretained(replyState).toOpaque())
+        AudioLogger.shared.log("HID", "RØDE NT1 5th Gen USB HID attached")
+        DispatchQueue.main.async { [weak self] in
+            self?.onHardwareHotplugChanged?(true)
+        }
+    }
+
+    private func handleDeviceRemovedOnLoop(_ dev: IOHIDDevice) {
+        if self.device === dev {
+            self.device = nil
+            AudioLogger.shared.log("HID", "RØDE NT1 5th Gen USB HID detached")
+            DispatchQueue.main.async { [weak self] in
+                self?.onHardwareHotplugChanged?(false)
+            }
+        }
+    }
+
+    private func performOnHIDLoop(_ block: @escaping () -> Void) {
+        guard let rl = workerRunLoop else { return }
+        CFRunLoopPerformBlock(rl, CFRunLoopMode.defaultMode.rawValue, block)
+        CFRunLoopWakeUp(rl)
+    }
+
+    private func refreshDeviceOnLoopIfNeeded() -> Bool {
+        if device != nil { return true }
+        guard let mgr = manager else { return false }
+        if let devs = IOHIDManagerCopyDevices(mgr) as? Set<IOHIDDevice>, let first = devs.first {
+            handleDeviceMatchedOnLoop(first)
+            return true
+        }
+        return false
     }
 
     private func xferOnQueue(outID: UInt8, inID: UInt8, payload: [UInt8]) -> [UInt8]? {
-        guard ensureConnectedOnQueue(), let hid = device, let rl = CFRunLoopGetCurrent() else { return nil }
-        IOHIDDeviceScheduleWithRunLoop(hid, rl, CFRunLoopMode.defaultMode.rawValue)
-        defer { IOHIDDeviceUnscheduleFromRunLoop(hid, rl, CFRunLoopMode.defaultMode.rawValue) }
+        guard refreshDeviceOnLoopIfNeeded(), let hid = device else { return nil }
+        for attempt in 0..<2 {
+            // Gentle 6ms EP0 pacing so we never collide with USB Audio Class 2.0 or RØDE Central!
+            CFRunLoopRunInMode(.defaultMode, attempt == 0 ? 0.006 : 0.025, false)
+            replyState.expectedReportID = inID
+            replyState.expectedCmd = payload[0]
+            replyState.reply = nil
 
-        replyState.expectedReportID = inID
-        replyState.expectedCmd = payload[0]
-        replyState.reply = nil
-
-        var full = [outID] + payload
-        if IOHIDDeviceSetReport(hid, kIOHIDReportTypeOutput, CFIndex(outID), &full, full.count) != kIOReturnSuccess {
-            disconnectOnQueue()
-            return nil
+            var full = [outID] + payload
+            let kr = IOHIDDeviceSetReport(hid, kIOHIDReportTypeOutput, CFIndex(outID), &full, full.count)
+            if kr != kIOReturnSuccess {
+                self.device = nil
+                if !refreshDeviceOnLoopIfNeeded() { return nil }
+                continue
+            }
+            let deadline = Date().addingTimeInterval(0.24)
+            while replyState.reply == nil && Date() < deadline {
+                CFRunLoopRunInMode(.defaultMode, 0.004, true)
+            }
+            if let r = replyState.reply {
+                return r
+            }
         }
-        let deadline = Date().addingTimeInterval(0.35)
-        while replyState.reply == nil && Date() < deadline {
-            CFRunLoopRunInMode(.defaultMode, 0.004, true)
-        }
-        return replyState.reply
+        return nil
     }
 
     private func getGranular(_ type: UInt8, _ param: UInt8) -> [UInt8]? {
@@ -707,30 +959,20 @@ final class RodeNT1HardwareBridge {
         return max(2.0, min(200.0, 5000.0 / (48000.0 * max(1e-6, acos(cosVal)))))
     }
 
-    // Direct hardware mute (Gain=0 dB + Gate=0 dB -> true -∞ dB silence across all macOS apps!)
-    func setHardwareMuteSync(_ muted: Bool, restore: RodeDSPSettings) {
-        ioQueue.sync {
-            if let devId = CoreAudioHelper.findRodeNT1DeviceID() {
-                CoreAudioHelper.setInputGainDb(deviceId: devId, db: muted ? 0.0 : restore.inputGainDb)
-            }
-            guard ensureConnectedOnQueue() else { return }
-            if muted {
-                _ = setGranular(1, 0, data: [1])
-                _ = setGranular(1, 1, data: writeI32(Int32.max)) // 0 dB gate threshold = dead mute
-            } else {
-                _ = setGranular(1, 0, data: [restore.gateEnabled ? 1 : 0])
-                let lin = pow(10.0, max(-90.0, min(0.0, restore.gateThresholdDb)) / 20.0)
-                _ = setGranular(1, 1, data: writeI32(clampQ31(lin)))
-            }
+    // Safe, non-blocking mute via CoreAudio Input Gain ONLY (never writes Gate=0dB into onboard flash!)
+    func setHardwareMuteAsync(_ muted: Bool, restoreGainDb: Double) {
+        if let devId = CoreAudioHelper.findRodeNT1DeviceID() {
+            CoreAudioHelper.setInputGainDb(deviceId: devId, db: muted ? 0.0 : max(20.0, restoreGainDb))
         }
     }
 
-    func readHardwareSettings(completion: @escaping (Bool, RodeDSPSettings?) -> Void) {
-        ioQueue.async { [weak self] in
-            guard let self = self, self.ensureConnectedOnQueue() else {
-                DispatchQueue.main.async { completion(false, nil) }; return
+    func readHardwareSettings(completion: @escaping (Bool, RodeDSPSettings?, Bool) -> Void) {
+        performOnHIDLoop { [weak self] in
+            guard let self = self, self.refreshDeviceOnLoopIfNeeded() else {
+                DispatchQueue.main.async { completion(false, nil, false) }; return
             }
             var st = RodeDSPSettings()
+            var healedStuckMute = false
             if let devId = CoreAudioHelper.findRodeNT1DeviceID(), let gain = CoreAudioHelper.getInputGainDb(deviceId: devId) {
                 st.inputGainDb = (gain * 2.0).rounded() / 2.0
             }
@@ -738,7 +980,7 @@ final class RodeNT1HardwareBridge {
             if let r = self.xferOnQueue(outID: 8, inID: 7, payload: hpfReq), r.count >= 4, r[2] == 0x41 {
                 st.hpfMode = min(2, Int(r[3]))
             } else {
-                DispatchQueue.main.async { completion(false, nil) }; return
+                DispatchQueue.main.async { completion(false, nil, false) }; return
             }
             if let en = self.getGranular(0, 0) { st.compEnabled = en[0] != 0 }
             if let th = self.getGranular(0, 1) { st.compThresholdDb = ((1.0 - self.invertCurve(self.readI32(th, 0), knots: Self.compThreshKnots) / 255.0) * 60.0 - 60.0).rounded() }
@@ -769,18 +1011,37 @@ final class RodeNT1HardwareBridge {
             if let dr = self.getGranular(3, 1), dr.count >= 5 { st.bigBottomDrivePct = (Double(dr[4]) / 255.0 * 100.0).rounded() }
             if let tn = self.getGranular(3, 2) { st.bigBottomTuneHz = (60.0 + Double(tn[0]) / 255.0 * 240.0).rounded() }
 
-            DispatchQueue.main.async { completion(true, st) }
+            // Auto-heal stuck hardware mute (e.g. Gate >= -8 dB or Gain <= 1 dB left in onboard DSP after force-quit!)
+            if (st.gateEnabled && st.gateThresholdDb > -8.0) || st.inputGainDb <= 1.0 {
+                let savedGain = UserDefaults.standard.double(forKey: "mr_audio_premute_gain_db")
+                let targetGain = savedGain >= 15.0 ? savedGain : 40.0
+                if st.inputGainDb <= 1.0 {
+                    st.inputGainDb = targetGain
+                    if let devId = CoreAudioHelper.findRodeNT1DeviceID() {
+                        _ = CoreAudioHelper.setInputGainDb(deviceId: devId, db: targetGain)
+                    }
+                }
+                if st.gateEnabled && st.gateThresholdDb > -8.0 {
+                    st.gateThresholdDb = -38.0
+                    _ = self.setGranular(1, 1, data: self.writeI32(self.clampQ31(pow(10.0, -38.0 / 20.0))))
+                }
+                healedStuckMute = true
+                AudioLogger.shared.log("HEAL", "Auto-recovered RØDE NT1 from stuck mute (Gain=\(st.inputGainDb)dB, Gate=\(st.gateThresholdDb)dB)")
+            }
+
+            AudioLogger.shared.log("HID", "Synced RØDE NT1 DSP: Gain=\(st.inputGainDb)dB HPF=\(st.hpfLabel) Gate=\(st.gateThresholdDb)dB")
+            DispatchQueue.main.async { completion(true, st, healedStuckMute) }
         }
     }
 
     func applyHardwareSettings(_ s: RodeDSPSettings, previous: RodeDSPSettings?, completion: @escaping (Bool) -> Void) {
-        ioQueue.async { [weak self] in
+        performOnHIDLoop { [weak self] in
             guard let self = self else { return }
             var allOk = true
             if previous == nil || abs((previous?.inputGainDb ?? -999) - s.inputGainDb) > 0.2 {
                 if let devId = CoreAudioHelper.findRodeNT1DeviceID() { _ = CoreAudioHelper.setInputGainDb(deviceId: devId, db: s.inputGainDb) }
             }
-            guard self.ensureConnectedOnQueue() else { DispatchQueue.main.async { completion(false) }; return }
+            guard self.refreshDeviceOnLoopIfNeeded() else { DispatchQueue.main.async { completion(false) }; return }
 
             if previous == nil || previous?.hpfMode != s.hpfMode {
                 var req = [UInt8](repeating: 0, count: 27); req[0] = 0x01; req[1] = 0x00; req[2] = UInt8(max(0, min(2, s.hpfMode)))
@@ -1109,6 +1370,7 @@ struct ColoredWaveSlice {
 // MARK: - Persistent App Config
 struct AudioMetersConfig: Codable {
     var selectedDeviceUID: String?
+    var preferRode: Bool?
     var theme: String
     var layoutMode: String
     var loudnessTarget: String
@@ -1200,8 +1462,11 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
     @Published var activeChannels: Int = 1
     @Published var isRunning: Bool = false
     @Published var permissionDenied: Bool = false
+    @Published var awaitingMicPrompt: Bool = false
+    @Published var tccZeroSignalWarning: Bool = false
     @Published var systemAudioPermissionError: String = ""
     @Published var toastMessage: String = ""
+    var preferRodeWhenAvailable: Bool = true
 
     // Visual & Layout Controls
     @Published var theme: MeterTheme = .miniCyber
@@ -1293,10 +1558,16 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
     // Hardware Bridges
     private let rodeBridge = RodeNT1HardwareBridge()
     private let obsBridge = OBSWebSocketBridge()
+    private var micCaptureTap: MicAudioCaptureTap?
     private var sysAudioTap: SystemAudioTap?
+    private var coreAudioDevListener: AudioObjectPropertyListenerBlock?
+    private var coreAudioDefListener: AudioObjectPropertyListenerBlock?
+    private var hotplugWorkItem: DispatchWorkItem?
     private var lastWrittenRodeDsp: RodeDSPSettings? = nil
     private var preMuteRodeDsp: RodeDSPSettings? = nil
     private var rodeWriteWorkItem: DispatchWorkItem?
+    private var zeroSignalFrames: Int = 0
+    private var loggedFirstLiveSignal: Bool = false
 
     // Voice Check Player & Recorder
     private var voiceCheckTimer: Timer?
@@ -1311,7 +1582,6 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
     private let clapTailTargetSamples = 48000 + 24000 // 1.5s @ 48kHz
 
     // Audio Engine & DSP Internals
-    private var audioEngine: AVAudioEngine?
     private let fftSize = 2048
     private var fftSetup: FFTSetup?
     private var hannWindow: [Float] = []
@@ -1327,6 +1597,7 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
     private var clipFilled: Int = 0
 
     private var displayTimer: Timer?
+    private var authPollTimer: Timer?
     private var saveWorkItem: DispatchWorkItem?
     private var lufsHistoryTick: Int = 0
 
@@ -1397,30 +1668,43 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
         fftSetup = vDSP_create_fftsetup(vDSP_Length(log2(Double(fftSize))), FFTRadix(kFFTRadix2))
 
         loadConfig()
-        refreshDevices()
+        refreshDevices(autoSwitchIfRodeAppears: true)
         rebuildBinTables(sampleRate: activeSampleRate)
 
         obsBridge.onConnectionChanged = { [weak self] ok in self?.obsConnected = ok }
         obsBridge.onRnnoiseStateChanged = { [weak self] en in self?.obsRnnoiseEnabled = en }
+        rodeBridge.onHardwareHotplugChanged = { [weak self] attached in
+            guard let self = self else { return }
+            if attached {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in
+                    self?.syncFromRodeHardware(silent: true, retryCount: 2)
+                }
+            } else {
+                self.rodeConnected = false
+            }
+        }
 
         let isShot = CommandLine.arguments.contains("--screenshot") || CommandLine.arguments.contains("--screenshot-quad")
-        if !isShot {
-            obsBridge.start()
-            requestMicAndStart()
-            syncFromRodeHardware(silent: true)
-            GlobalHotkeyManager.shared.onMuteToggle = { [weak self] in self?.toggleGlobalMute() }
-            GlobalHotkeyManager.shared.registerMuteHotkey()
-        } else {
+        if isShot {
             layoutMode = CommandLine.arguments.contains("--screenshot") ? .bar : .quad
             showRodeDrawer = !CommandLine.arguments.contains("--screenshot")
             populateDemoVisualization()
         }
     }
 
-    deinit {
-        if isGlobalMuted, let restore = preMuteRodeDsp {
-            rodeBridge.setHardwareMuteSync(false, restore: restore)
+    func startAfterWindowReady() {
+        setupAudioHotplugObservers()
+        obsBridge.start()
+        requestMicAndStart()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+            self?.syncFromRodeHardware(silent: true, retryCount: 2)
         }
+        GlobalHotkeyManager.shared.onMuteToggle = { [weak self] in self?.toggleGlobalMute() }
+        GlobalHotkeyManager.shared.registerMuteHotkey()
+    }
+
+    deinit {
+        ensureUnmutedOnExit()
         GlobalHotkeyManager.shared.unregister()
         obsBridge.stop()
         stopEngine()
@@ -1428,11 +1712,58 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
     }
 
     func ensureUnmutedOnExit() {
-        if isGlobalMuted, let restore = preMuteRodeDsp {
-            rodeBridge.setHardwareMuteSync(false, restore: restore)
+        if isGlobalMuted {
+            let restoreGain = preMuteRodeDsp?.inputGainDb ?? max(38.0, rodeDsp.inputGainDb)
+            rodeBridge.setHardwareMuteAsync(false, restoreGainDb: restoreGain)
             obsBridge.setObsMicMuted(false)
             isGlobalMuted = false
         }
+    }
+
+    private func setupAudioHotplugObservers() {
+        let triggerHotplug: () -> Void = { [weak self] in
+            guard let self = self else { return }
+            self.hotplugWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                let oldUID = self.selectedDeviceUID
+                let oldCount = self.devices.count
+                self.refreshDevices(autoSwitchIfRodeAppears: true)
+                AudioLogger.shared.log("HOTPLUG", "Devices updated (\(oldCount) -> \(self.devices.count)), active='\(self.activeDeviceName)'")
+                if self.sourceMode == .microphone && (self.selectedDeviceUID != oldUID || !self.isRunning) {
+                    self.restartEngine()
+                    if self.activeDeviceName.localizedCaseInsensitiveContains("RØDE") || self.activeDeviceName.localizedCaseInsensitiveContains("RODE") || self.activeDeviceName.localizedCaseInsensitiveContains("NT1") {
+                        self.showToast(self.tr("🎙 Подключён \(self.activeDeviceName)", "🎙 Connected \(self.activeDeviceName)"))
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                            self?.syncFromRodeHardware(silent: true, retryCount: 2)
+                        }
+                    }
+                }
+            }
+            self.hotplugWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.50, execute: item)
+        }
+
+        var devAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let devBlock: AudioObjectPropertyListenerBlock = { _, _ in triggerHotplug() }
+        coreAudioDevListener = devBlock
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &devAddr, DispatchQueue.main, devBlock)
+
+        var defAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let defBlock: AudioObjectPropertyListenerBlock = { _, _ in triggerHotplug() }
+        coreAudioDefListener = defBlock
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &defAddr, DispatchQueue.main, defBlock)
+
+        NotificationCenter.default.addObserver(forName: AVCaptureDevice.wasConnectedNotification, object: nil, queue: .main) { _ in triggerHotplug() }
+        NotificationCenter.default.addObserver(forName: AVCaptureDevice.wasDisconnectedNotification, object: nil, queue: .main) { _ in triggerHotplug() }
     }
 
     // MARK: - Persistence
@@ -1440,6 +1771,7 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
         guard let raw = UserDefaults.standard.data(forKey: cfgKey),
               let c = try? JSONDecoder().decode(AudioMetersConfig.self, from: raw) else { return }
         if let uid = c.selectedDeviceUID { selectedDeviceUID = uid }
+        preferRodeWhenAvailable = c.preferRode ?? true
         if let t = MeterTheme(rawValue: c.theme) { theme = t }
         if let lm = MeterLayoutMode(rawValue: c.layoutMode) { layoutMode = lm }
         if let lt = LoudnessTarget(rawValue: c.loudnessTarget) { loudnessTarget = lt }
@@ -1479,7 +1811,8 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
     func saveConfigNow() {
         guard !CommandLine.arguments.contains("--screenshot") && !CommandLine.arguments.contains("--screenshot-quad") else { return }
         let c = AudioMetersConfig(
-            selectedDeviceUID: selectedDeviceUID, theme: theme.rawValue, layoutMode: layoutMode.rawValue,
+            selectedDeviceUID: selectedDeviceUID, preferRode: preferRodeWhenAvailable,
+            theme: theme.rawValue, layoutMode: layoutMode.rawValue,
             loudnessTarget: loudnessTarget.rawValue, spectrumTilt: spectrumTilt, alwaysOnTop: alwaysOnTop,
             showWaveform: showWaveform, showOscilloscope: showOscilloscope, showSpectrum: showSpectrum,
             showSpectrogram: showSpectrogram, showLoudness: showLoudness, showStereo: showStereo,
@@ -1493,24 +1826,23 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
         if let data = try? JSONEncoder().encode(c) { UserDefaults.standard.set(data, forKey: cfgKey) }
     }
 
-    // MARK: - Global Hardware Mute (⌘⇧M — RØDE NT1 Hardware + OBS Sync!)
+    // MARK: - Global Hardware Mute (⌘⇧M — Safe CoreAudio Gain Mute + OBS Sync!)
     func toggleGlobalMute() {
         if !isGlobalMuted {
             preMuteRodeDsp = rodeDsp
-            isGlobalMuted = true
-            DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-                guard let self = self, let restore = self.preMuteRodeDsp else { return }
-                self.rodeBridge.setHardwareMuteSync(true, restore: restore)
+            if rodeDsp.inputGainDb >= 10.0 {
+                UserDefaults.standard.set(rodeDsp.inputGainDb, forKey: "mr_audio_premute_gain_db")
             }
+            isGlobalMuted = true
+            rodeBridge.setHardwareMuteAsync(true, restoreGainDb: rodeDsp.inputGainDb)
             obsBridge.setObsMicMuted(true)
             onMuteStateChanged?(true)
             showToast(tr("🔇 МИКРОФОН ВЫКЛЮЧЕН (⌘⇧M)", "🔇 MIC MUTED (⌘⇧M)"))
         } else {
-            let restore = preMuteRodeDsp ?? rodeDsp
+            let saved = UserDefaults.standard.double(forKey: "mr_audio_premute_gain_db")
+            let restoreGain = preMuteRodeDsp?.inputGainDb ?? (saved >= 15.0 ? saved : 40.0)
             isGlobalMuted = false
-            DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-                self?.rodeBridge.setHardwareMuteSync(false, restore: restore)
-            }
+            rodeBridge.setHardwareMuteAsync(false, restoreGainDb: restoreGain)
             obsBridge.setObsMicMuted(false)
             onMuteStateChanged?(false)
             showToast(tr("🎙 Микрофон включён", "🎙 Mic Live"))
@@ -1539,19 +1871,28 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
         }
     }
 
-    func syncFromRodeHardware(silent: Bool = false) {
+    func syncFromRodeHardware(silent: Bool = false, retryCount: Int = 1) {
         refreshRodeStreamFormatBadge()
         rodeSyncing = true
-        rodeBridge.readHardwareSettings { [weak self] ok, settings in
+        rodeBridge.readHardwareSettings { [weak self] ok, settings, healedMute in
             guard let self = self else { return }
             self.rodeSyncing = false
             self.rodeConnected = ok
             if ok, let st = settings {
+                if st.inputGainDb >= 15.0 {
+                    UserDefaults.standard.set(st.inputGainDb, forKey: "mr_audio_premute_gain_db")
+                }
                 self.rodeDsp = st
                 self.lastWrittenRodeDsp = st
                 if self.activeABSlot == "A" { self.slotADsp = st } else { self.slotBDsp = st }
-                if !silent {
+                if healedMute {
+                    self.showToast(self.tr("🔧 Восстановлен звук RØDE NT1 (снят залипший Mute → Gain \(Int(st.inputGainDb))dB)", "🔧 Recovered RØDE NT1 from stuck mute"))
+                } else if !silent {
                     self.showToast(self.tr("✓ Считано с RØDE NT1 (Gain \(Int(st.inputGainDb))dB, HPF \(st.hpfLabel))", "✓ Synced from RØDE NT1"))
+                }
+            } else if retryCount > 0 && CoreAudioHelper.findRodeNT1DeviceID() != nil {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                    self?.syncFromRodeHardware(silent: silent, retryCount: retryCount - 1)
                 }
             } else if !silent {
                 self.showToast(self.tr("RØDE NT1 5th Gen не найден по USB", "RØDE NT1 5th Gen USB not found"))
@@ -1817,11 +2158,18 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
         restartEngine()
     }
 
-    func refreshDevices() {
+    func refreshDevices(autoSwitchIfRodeAppears: Bool = true) {
         let list = CoreAudioHelper.listInputDevices()
         devices = list
-        if selectedDeviceUID.isEmpty || !list.contains(where: { $0.uid == selectedDeviceUID }) {
-            if let rode = list.first(where: { $0.name.localizedCaseInsensitiveContains("RØDE") || $0.name.localizedCaseInsensitiveContains("RODE") }) {
+        let rodeDev = list.first(where: {
+            $0.name.localizedCaseInsensitiveContains("NT1")
+            || $0.name.localizedCaseInsensitiveContains("RØDE")
+            || $0.name.localizedCaseInsensitiveContains("RODE")
+        })
+        if autoSwitchIfRodeAppears && preferRodeWhenAvailable, let rode = rodeDev {
+            selectedDeviceUID = rode.uid
+        } else if selectedDeviceUID.isEmpty || !list.contains(where: { $0.uid == selectedDeviceUID }) {
+            if let rode = rodeDev {
                 selectedDeviceUID = rode.uid
             } else {
                 let defId = CoreAudioHelper.defaultInputDeviceID()
@@ -1835,11 +2183,24 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
     }
 
     func selectDevice(uid: String) {
+        let rodeIsPresent = devices.contains(where: {
+            $0.name.localizedCaseInsensitiveContains("NT1")
+            || $0.name.localizedCaseInsensitiveContains("RØDE")
+            || $0.name.localizedCaseInsensitiveContains("RODE")
+        })
+        if let picked = devices.first(where: { $0.uid == uid }) {
+            let pickedIsRode = picked.name.localizedCaseInsensitiveContains("NT1")
+                || picked.name.localizedCaseInsensitiveContains("RØDE")
+                || picked.name.localizedCaseInsensitiveContains("RODE")
+            if pickedIsRode {
+                preferRodeWhenAvailable = true
+            } else if rodeIsPresent {
+                preferRodeWhenAvailable = false
+            }
+            activeDeviceName = picked.name; activeSampleRate = picked.sampleRate; activeChannels = picked.inputChannels
+        }
         selectedDeviceUID = uid
         sourceMode = .microphone
-        if let dev = devices.first(where: { $0.uid == uid }) {
-            activeDeviceName = dev.name; activeSampleRate = dev.sampleRate; activeChannels = dev.inputChannels
-        }
         refreshRodeStreamFormatBadge()
         resetLoudnessStats(); scheduleSaveConfig(); restartEngine()
     }
@@ -1892,17 +2253,75 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
         showToast(tr("Ошибка сохранения WAV", "WAV save failed"))
     }
 
-    // MARK: - Audio Capture Engine (Mic AVAudioEngine OR System ScreenCaptureKit)
+    // MARK: - Audio Capture Engine (Mic AVCaptureSession Float32 OR System ScreenCaptureKit)
     func requestMicAndStart() {
-        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        let st = AVCaptureDevice.authorizationStatus(for: .audio)
+        AudioLogger.shared.log("TCC", "Microphone authorizationStatus = \(st.rawValue)")
+        switch st {
         case .authorized:
-            permissionDenied = false; startEngine()
+            authPollTimer?.invalidate(); authPollTimer = nil
+            awaitingMicPrompt = false
+            permissionDenied = false
+            startEngine()
         case .notDetermined:
+            awaitingMicPrompt = true
+            permissionDenied = false
+            NSApp.activate(ignoringOtherApps: true)
+            startAuthPollTimer()
             AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
-                DispatchQueue.main.async { self?.permissionDenied = !granted; if granted { self?.startEngine() } }
+                AudioLogger.shared.log("TCC", "requestAccess callback granted = \(granted)")
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.awaitingMicPrompt = false
+                    self.permissionDenied = !granted
+                    if granted {
+                        self.authPollTimer?.invalidate(); self.authPollTimer = nil
+                        self.startEngine()
+                    }
+                }
             }
         default:
+            awaitingMicPrompt = false
             permissionDenied = true
+            startAuthPollTimer()
+        }
+    }
+
+    private func startAuthPollTimer() {
+        authPollTimer?.invalidate()
+        authPollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] t in
+            guard let self = self else { t.invalidate(); return }
+            let cur = AVCaptureDevice.authorizationStatus(for: .audio)
+            if cur == .authorized {
+                t.invalidate()
+                self.authPollTimer = nil
+                self.awaitingMicPrompt = false
+                self.permissionDenied = false
+                AudioLogger.shared.log("TCC", "Microphone authorized via poll — starting engine!")
+                if !self.isRunning && self.sourceMode == .microphone {
+                    self.startEngine()
+                }
+            } else if cur == .denied || cur == .restricted {
+                self.awaitingMicPrompt = false
+                if !self.permissionDenied { self.permissionDenied = true }
+            }
+        }
+    }
+
+    func resetMicrophoneTCCAndRelaunch() {
+        AudioLogger.shared.log("TCC", "User requested TCC Microphone reset & relaunch")
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        task.arguments = ["reset", "Microphone", "es.mrmo.MrAudioMeters"]
+        try? task.run()
+        task.waitUntilExit()
+        let appURL = FileManager.default.fileExists(atPath: "/Applications/Mr. Audio Meters.app")
+            ? URL(fileURLWithPath: "/Applications/Mr. Audio Meters.app")
+            : URL(fileURLWithPath: Bundle.main.bundlePath)
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: appURL, configuration: cfg) { _, _ in
+            DispatchQueue.main.async { exit(0) }
         }
     }
 
@@ -1910,8 +2329,7 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
 
     func stopEngine() {
         displayTimer?.invalidate(); displayTimer = nil
-        if let eng = audioEngine { eng.inputNode.removeTap(onBus: 0); eng.stop() }
-        audioEngine = nil
+        micCaptureTap?.stop(); micCaptureTap = nil
         sysAudioTap?.stop(); sysAudioTap = nil
         isRunning = false
     }
@@ -1982,30 +2400,42 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
             return
         }
 
-        let engine = AVAudioEngine()
-        let inputNode = engine.inputNode
-        if let targetDev = devices.first(where: { $0.uid == selectedDeviceUID }), let au = inputNode.audioUnit {
-            var devId = targetDev.id
-            AudioUnitSetProperty(au, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &devId, UInt32(MemoryLayout<AudioDeviceID>.size))
-        }
-        let fmt = inputNode.outputFormat(forBus: 0)
-        guard fmt.sampleRate > 0 && fmt.channelCount > 0 else { return }
-        activeSampleRate = fmt.sampleRate; activeChannels = Int(fmt.channelCount)
-        rebuildBinTables(sampleRate: fmt.sampleRate)
+        zeroSignalFrames = 0
+        tccZeroSignalWarning = false
+        loggedFirstLiveSignal = false
 
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buffer, _ in
-            guard let self = self, let chData = buffer.floatChannelData else { return }
-            let n = Int(buffer.frameLength); guard n > 0 else { return }
-            let c0 = chData[0]
-            let c1 = buffer.format.channelCount >= 2 ? chData[1] : chData[0]
-            self.pushSamplesIntoRing(left: c0, right: c1, count: n)
+        let tap = MicAudioCaptureTap()
+        tap.onActiveDeviceResolved = { [weak self] name, uid in
+            guard let self = self else { return }
+            self.activeDeviceName = name
+            self.selectedDeviceUID = uid
+            self.refreshRodeStreamFormatBadge()
         }
-
-        do {
-            try engine.start()
-            audioEngine = engine; isRunning = true
+        tap.onAudioSamples = { [weak self] l, r, sr, ch in
+            guard let self = self else { return }
+            if abs(sr - self.activeSampleRate) > 10.0 {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    self.activeSampleRate = sr
+                    self.activeChannels = ch
+                    self.rebuildBinTables(sampleRate: sr)
+                }
+            }
+            l.withUnsafeBufferPointer { lb in
+                r.withUnsafeBufferPointer { rb in
+                    guard let lp = lb.baseAddress, let rp = rb.baseAddress else { return }
+                    self.pushSamplesIntoRing(left: lp, right: rp, count: min(l.count, r.count))
+                }
+            }
+        }
+        tap.onError = { [weak self] _ in
+            DispatchQueue.main.async { self?.isRunning = false }
+        }
+        if tap.start(preferredUID: selectedDeviceUID, preferRode: preferRodeWhenAvailable) {
+            micCaptureTap = tap
+            isRunning = true
             startDisplayLoop()
-        } catch {
+        } else {
             isRunning = false
         }
     }
@@ -2075,6 +2505,25 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
         let curRmsDb  = max(-72.0, 20.0 * log10(max(rms, 1e-6)))
         let corrDenom = sqrt(sumLL * sumRR)
         let curCorr: Float = corrDenom > 1e-9 ? max(-1, min(1, sumLR / corrDenom)) : 1.0
+
+        // Detect macOS TCC silent-zero stream vs live analog mic signal!
+        if sourceMode == .microphone && !isGlobalMuted {
+            let isVirtualDev = activeDeviceName.localizedCaseInsensitiveContains("BlackHole") || activeDeviceName.localizedCaseInsensitiveContains("NoMachine")
+            if maxAbs > 0 {
+                zeroSignalFrames = 0
+                if tccZeroSignalWarning { tccZeroSignalWarning = false }
+                if !loggedFirstLiveSignal {
+                    loggedFirstLiveSignal = true
+                    AudioLogger.shared.log("SIGNAL", "Live non-zero audio confirmed on '\(activeDeviceName)' (peak=\(String(format: "%.1f", curPeakDb)) dBFS)")
+                }
+            } else if !isVirtualDev {
+                zeroSignalFrames += 1
+                if zeroSignalFrames == 75 && !tccZeroSignalWarning {
+                    tccZeroSignalWarning = true
+                    AudioLogger.shared.log("TCC-WARN", "75 frames of exact 0.0 detected on '\(activeDeviceName)' — macOS TCC likely zeroing stream")
+                }
+            }
+        }
 
         // Live Noise Gate HUD status — ONLY publish when Bool actually flips!
         let gateThresh = Float(rodeDsp.gateThresholdDb)
@@ -2602,7 +3051,12 @@ struct AudioMetersView: View {
                             }
                         }
                         Divider()
-                        Button(eng.tr("🔄 Обновить входы", "🔄 Refresh Inputs")) { eng.refreshDevices(); eng.restartEngine() }
+                        Button(eng.tr("🔄 Обновить входы и RØDE USB", "🔄 Refresh Inputs & RØDE USB")) {
+                            eng.preferRodeWhenAvailable = true
+                            eng.refreshDevices(autoSwitchIfRodeAppears: true)
+                            eng.restartEngine()
+                            eng.syncFromRodeHardware(silent: false, retryCount: 2)
+                        }
                     } label: {
                         HStack(spacing: 4) {
                             Circle().fill(eng.isGlobalMuted ? Color.red : (eng.isRunning ? Color.green : Color.orange)).frame(width: 6, height: 6)
@@ -2910,18 +3364,39 @@ struct AudioMetersView: View {
 
             hairlineH
 
-            // Permission Banners (Mic or System Audio ScreenCaptureKit)
-            if eng.permissionDenied && eng.sourceMode == .microphone {
+            // Permission Banners (Mic Prompt, Denied, Stale TCC Silent-Zero, or System Audio)
+            if eng.awaitingMicPrompt && eng.sourceMode == .microphone {
+                HStack(spacing: 8) {
+                    Image(systemName: "mic.badge.plus").foregroundColor(.cyan)
+                    Text(eng.tr("Нажмите «Разрешить» во всплывающем окне macOS, чтобы пустить звук с RØDE NT1 в анализатор", "Click 'Allow' in the macOS popup to let RØDE NT1 audio into the analyzer"))
+                        .font(.system(size: 10.5, weight: .semibold)).foregroundColor(.cyan)
+                    Spacer()
+                    Button(eng.tr("Показать запрос", "Prompt")) { eng.requestMicAndStart() }.buttonStyle(.borderedProminent).controlSize(.small)
+                    Button(eng.tr("Настройки", "Settings")) {
+                        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") { NSWorkspace.shared.open(u) }
+                    }.buttonStyle(.bordered).controlSize(.small)
+                }.padding(.horizontal, 12).padding(.vertical, 6).background(Color.cyan.opacity(0.14))
+            } else if eng.permissionDenied && eng.sourceMode == .microphone {
                 HStack(spacing: 8) {
                     Image(systemName: "mic.slash.fill").foregroundColor(.orange)
                     Text(eng.tr("Дайте доступ к Микрофону: Системные настройки → Конфиденциальность → Микрофон", "Grant Microphone access in System Settings → Privacy & Security → Microphone"))
                         .font(.system(size: 10.5, weight: .semibold)).foregroundColor(.orange)
                     Spacer()
+                    Button(eng.tr("🔓 Запросить заново", "🔓 Re-request")) { eng.resetMicrophoneTCCAndRelaunch() }.buttonStyle(.borderedProminent).controlSize(.small)
                     Button(eng.tr("Настройки", "Settings")) {
                         if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") { NSWorkspace.shared.open(u) }
-                    }.buttonStyle(.borderedProminent).controlSize(.small)
-                    Button(eng.tr("Повторить", "Retry")) { eng.requestMicAndStart() }.buttonStyle(.bordered).controlSize(.small)
+                    }.buttonStyle(.bordered).controlSize(.small)
                 }.padding(.horizontal, 12).padding(.vertical, 6).background(Color.orange.opacity(0.14))
+            } else if eng.tccZeroSignalWarning && eng.sourceMode == .microphone {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
+                    Text(eng.tr("macOS глушит поток микрофона (0.0 dB) после обновления программы — обновите доступ в 1 клик:", "macOS is muting microphone audio after app update — refresh permission in 1 click:"))
+                        .font(.system(size: 10.5, weight: .semibold)).foregroundColor(.orange)
+                    Spacer()
+                    Button(eng.tr("🔓 Обновить доступ к Микрофону", "🔓 Refresh Mic Access")) {
+                        eng.resetMicrophoneTCCAndRelaunch()
+                    }.buttonStyle(.borderedProminent).controlSize(.small)
+                }.padding(.horizontal, 12).padding(.vertical, 6).background(Color.orange.opacity(0.16))
             }
             if !eng.systemAudioPermissionError.isEmpty && eng.sourceMode == .systemAudio {
                 HStack(spacing: 8) {
@@ -3668,6 +4143,32 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     var window: FloatingMetersPanel!
     var statusItem: NSStatusItem!
     let eng = AudioAnalyzerEngine()
+    private var isTerminating = false
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: eng.tr("Скрыть Mr. Audio Meters", "Hide Mr. Audio Meters"), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: eng.tr("Показать все", "Show All"), action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        appMenu.addItem(NSMenuItem.separator())
+        let qItem = NSMenuItem(title: eng.tr("Выйти из Mr. Audio Meters", "Quit Mr. Audio Meters"), action: #selector(quitApp), keyEquivalent: "q")
+        qItem.target = self
+        appMenu.addItem(qItem)
+        appMenuItem.submenu = appMenu
+
+        let winMenuItem = NSMenuItem()
+        mainMenu.addItem(winMenuItem)
+        let winMenu = NSMenu(title: eng.tr("Окно", "Window"))
+        winMenu.addItem(withTitle: eng.tr("Свернуть", "Minimize"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        let closeItem = NSMenuItem(title: eng.tr("Закрыть и выйти", "Close & Quit"), action: #selector(quitApp), keyEquivalent: "w")
+        closeItem.target = self
+        winMenu.addItem(closeItem)
+        winMenuItem.submenu = winMenu
+
+        NSApp.mainMenu = mainMenu
+    }
 
     private func idealSize(for mode: MeterLayoutMode, drawer: Bool) -> NSSize {
         let baseH: CGFloat = mode == .quad ? 405 : 215
@@ -3678,6 +4179,7 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
+        setupMainMenu()
         let isShotBar  = CommandLine.arguments.contains("--screenshot")
         let isShotQuad = CommandLine.arguments.contains("--screenshot-quad")
 
@@ -3742,6 +4244,9 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         setupMenuBar()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+            self?.eng.startAfterWindowReady()
+        }
     }
 
     func animateResize(mode: MeterLayoutMode, drawer: Bool) {
@@ -3832,7 +4337,33 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func windowDidMove(_ notification: Notification)   { eng.savedWindowFrame = window.frame; eng.scheduleSaveConfig() }
     func windowDidResize(_ notification: Notification) { eng.savedWindowFrame = window.frame; eng.scheduleSaveConfig() }
-    func applicationWillTerminate(_ notification: Notification) { eng.ensureUnmutedOnExit(); eng.saveConfigNow(); eng.stopEngine() }
+    func windowWillClose(_ notification: Notification) { quitApp() }
+
+    private func performFastCleanup() {
+        guard !isTerminating else { return }
+        isTerminating = true
+        if let win = window { eng.savedWindowFrame = win.frame }
+        if let si = statusItem {
+            NSStatusBar.system.removeStatusItem(si)
+            statusItem = nil
+        }
+        eng.ensureUnmutedOnExit()
+        eng.saveConfigNow()
+        eng.stopEngine()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        performFastCleanup()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showWin()
+        return true
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        return true
+    }
 
     @objc func showWin()       { window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
     @objc func doMute()        { eng.toggleGlobalMute() }
@@ -3848,7 +4379,11 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
     @objc func togglePin()   { eng.setAlwaysOnTop(!eng.alwaysOnTop) }
     @objc func toggleLogin() { LaunchAgentManager.setEnabled(!LaunchAgentManager.isEnabled) }
-    @objc func quitApp()     { eng.ensureUnmutedOnExit(); eng.saveConfigNow(); NSApp.terminate(nil) }
+    @objc func quitApp() {
+        performFastCleanup()
+        NSApp.terminate(nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { exit(0) }
+    }
 }
 
 let app = NSApplication.shared

@@ -3,6 +3,9 @@ import SwiftUI
 import Foundation
 import UniformTypeIdentifiers
 import Vision
+import AVFoundation
+import CoreAudio
+import CoreMedia
 
 // MARK: - Diagnostic File & UI Logger
 final class FileLogger {
@@ -119,7 +122,7 @@ final class FloatingStudioPanel: NSPanel {
 }
 
 // MARK: - Studio Controller v2.2
-final class StudioController: NSObject, ObservableObject, URLSessionWebSocketDelegate {
+final class StudioController: NSObject, ObservableObject, URLSessionWebSocketDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     // Localization (EN / RU) & UI Modes
     @Published var lang: String = {
         if let saved = UserDefaults.standard.string(forKey: "pixelprocam_lang") {
@@ -236,7 +239,8 @@ final class StudioController: NSObject, ObservableObject, URLSessionWebSocketDel
     @Published var rodeLipSyncMs: Double = 35.0
     @Published var rodeSafetyLimiter: Bool = true
     @Published var isRodeMuted: Bool = false
-    @Published var liveVuEnabled: Bool = false
+    @Published var rodeHardwareConnected: Bool = false
+    @Published var liveVuEnabled: Bool = true
     @Published var isPrivacyStandby: Bool = false
     @Published var isBlackoutEnabled: Bool = false
 
@@ -244,6 +248,10 @@ final class StudioController: NSObject, ObservableObject, URLSessionWebSocketDel
     let previewState = LivePreviewState()
     var onStatusChangeForMenuBar: (() -> Void)?
     var onWindowSizeChangeRequested: (() -> Void)?
+
+    private var directVuSession: AVCaptureSession?
+    private let directVuQueue = DispatchQueue(label: "es.mrmo.pixelcam.vu", qos: .utility)
+    private var coreAudioListenerBlock: AudioObjectPropertyListenerBlock?
 
     private var webSocketTask: URLSessionWebSocketTask?
     private var urlSession: URLSession!
@@ -265,13 +273,13 @@ final class StudioController: NSObject, ObservableObject, URLSessionWebSocketDel
 
     let adbPath: String = {
         let bundled = Bundle.main.bundlePath + "/Contents/MacOS/adb"
+        let appBundled = "/Applications/Mr. Pixel Camera.app/Contents/MacOS/adb"
         let mrPixelApp = "\(NSHomeDirectory())/Desktop/PixelProCam/Mr. Pixel Camera.app/Contents/MacOS/adb"
-        let desktopApp = "\(NSHomeDirectory())/Desktop/PixelProCam/PixelProCam Studio.app/Contents/MacOS/adb"
         let localBin = "\(NSHomeDirectory())/Desktop/PixelProCam/bin/adb"
-        for p in [bundled, mrPixelApp, desktopApp, localBin, "/opt/homebrew/bin/adb", "/usr/local/bin/adb"] {
+        for p in [bundled, appBundled, mrPixelApp, localBin, "/opt/homebrew/bin/adb", "/usr/local/bin/adb"] {
             if FileManager.default.isExecutableFile(atPath: p) { return p }
         }
-        return mrPixelApp
+        return appBundled
     }()
 
     @Published var pixelSerial: String = "55141FDCH000EC"
@@ -574,7 +582,7 @@ final class StudioController: NSObject, ObservableObject, URLSessionWebSocketDel
         DispatchQueue.global(qos: .utility).async {
             let task = Process()
             task.executableURL = URL(fileURLWithPath: self.adbPath)
-            task.arguments = ["devices"]
+            task.arguments = ["devices", "-l"]
             let pipe = Pipe()
             task.standardOutput = pipe
             task.standardError = Pipe()
@@ -582,15 +590,138 @@ final class StudioController: NSObject, ObservableObject, URLSessionWebSocketDel
                 let data = pipe.fileHandleForReading.readDataToEndOfFile()
                 let out = String(data: data, encoding: .utf8) ?? ""
                 for line in out.components(separatedBy: .newlines) {
-                    let parts = line.split(separator: "\t")
-                    if parts.count == 2 && parts[1] == "device" {
-                        let serial = String(parts[0])
-                        DispatchQueue.main.async {
-                            self.pixelSerial = serial
-                        }
+                    guard line.contains(" device ") && line.localizedCaseInsensitiveContains("Pixel") else { continue }
+                    if let serial = line.split(whereSeparator: { $0.isWhitespace }).first {
+                        let s = String(serial)
+                        DispatchQueue.main.async { self.pixelSerial = s }
                         break
                     }
                 }
+            }
+        }
+    }
+
+    // MARK: - Direct RØDE NT1 Hot-Plug & Zero-OBS VU Meter
+    func setupCoreAudioRodeHotplug() {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                self?.refreshRodeDirectConnectionAndVu()
+            }
+        }
+        coreAudioListenerBlock = block
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, DispatchQueue.main, block)
+        NotificationCenter.default.addObserver(forName: AVCaptureDevice.wasConnectedNotification, object: nil, queue: .main) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { self?.refreshRodeDirectConnectionAndVu() }
+        }
+        NotificationCenter.default.addObserver(forName: AVCaptureDevice.wasDisconnectedNotification, object: nil, queue: .main) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) { self?.refreshRodeDirectConnectionAndVu() }
+        }
+    }
+
+    private func findRodeCaptureDevice() -> AVCaptureDevice? {
+        let ds = AVCaptureDevice.DiscoverySession(deviceTypes: [.microphone, .external], mediaType: .audio, position: .unspecified)
+        return ds.devices.first(where: {
+            $0.localizedName.localizedCaseInsensitiveContains("NT1")
+            || $0.localizedName.localizedCaseInsensitiveContains("RØDE")
+            || $0.localizedName.localizedCaseInsensitiveContains("RODE")
+        })
+    }
+
+    func refreshRodeDirectConnectionAndVu() {
+        let rodeDev = findRodeCaptureDevice()
+        let isConn = (rodeDev != nil)
+        if rodeHardwareConnected != isConn {
+            rodeHardwareConnected = isConn
+            FileLogger.shared.log("AUDIO", isConn ? "RØDE NT1 5th Gen connected (\(rodeDev?.uniqueID ?? ""))" : "RØDE NT1 5th Gen disconnected")
+        }
+        if isConn, let uid = rodeDev?.uniqueID, obsConnected {
+            sendOBSRequest(type: "SetInputSettings", data: [
+                "inputName": "RØDE NT1 5th Gen",
+                "inputSettings": ["device_id": uid],
+                "overlay": true
+            ], id: "bind_rode_uid")
+        }
+        stopDirectVuCapture()
+        guard liveVuEnabled, let target = rodeDev else {
+            vuState.level = 0.0
+            return
+        }
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        if status == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] ok in
+                if ok { DispatchQueue.main.async { self?.refreshRodeDirectConnectionAndVu() } }
+            }
+            return
+        }
+        guard status == .authorized else { return }
+
+        let sess = AVCaptureSession()
+        if let inp = try? AVCaptureDeviceInput(device: target), sess.canAddInput(inp) {
+            sess.addInput(inp)
+            let out = AVCaptureAudioDataOutput()
+            out.audioSettings = [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVLinearPCMBitDepthKey: 32,
+                AVLinearPCMIsFloatKey: true,
+                AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsNonInterleaved: false
+            ]
+            out.setSampleBufferDelegate(self, queue: directVuQueue)
+            if sess.canAddOutput(out) {
+                sess.addOutput(out)
+                directVuSession = sess
+                directVuQueue.async { sess.startRunning() }
+            }
+        }
+    }
+
+    func stopDirectVuCapture() {
+        if let s = directVuSession {
+            directVuSession = nil
+            directVuQueue.async { s.stopRunning() }
+        }
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard liveVuEnabled, !isRodeMuted,
+              let fmt = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt)?.pointee else { return }
+        let n = CMSampleBufferGetNumSamples(sampleBuffer)
+        guard n > 0 else { return }
+        var ablSize = 0
+        CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer, bufferListSizeNeededOut: &ablSize, bufferListOut: nil, bufferListSize: 0,
+            blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, blockBufferOut: nil
+        )
+        guard ablSize > 0 else { return }
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: ablSize, alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { raw.deallocate() }
+        let ablPtr = raw.assumingMemoryBound(to: AudioBufferList.self)
+        var block: CMBlockBuffer?
+        guard CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer, bufferListSizeNeededOut: nil, bufferListOut: ablPtr, bufferListSize: ablSize,
+            blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: &block
+        ) == noErr else { return }
+        let bufs = UnsafeMutableAudioBufferListPointer(ablPtr)
+        guard let mData = bufs.first?.mData else { return }
+        let total = n * max(1, Int(asbd.mChannelsPerFrame))
+        let ptr = mData.assumingMemoryBound(to: Float.self)
+        var peak: Float = 0
+        for i in 0..<total {
+            let a = abs(ptr[i])
+            if a > peak { peak = a }
+        }
+        let normalized = min(1.0, max(0.0, pow(Double(peak), 0.35)))
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if abs(self.vuState.level - normalized) > 0.02 {
+                self.vuState.level = normalized
             }
         }
     }
@@ -606,11 +737,14 @@ final class StudioController: NSObject, ObservableObject, URLSessionWebSocketDel
 
     func setLiveVuMeter(enabled: Bool) {
         liveVuEnabled = enabled
-        FileLogger.shared.log("AUDIO", "Live 60Hz VU-Meter toggled: \(enabled)")
+        FileLogger.shared.log("AUDIO", "Live VU-Meter toggled: \(enabled)")
         if !enabled {
             vuState.level = 0.0
+            stopDirectVuCapture()
+        } else {
+            refreshRodeDirectConnectionAndVu()
         }
-        connectOBS()
+        if obsConnected { connectOBS() }
     }
 
     private func sendIdentify() {
@@ -689,10 +823,34 @@ final class StudioController: NSObject, ObservableObject, URLSessionWebSocketDel
         sendOBSRequest(type: "StartVirtualCam", data: [:], id: "init_start_vcam")
         sendOBSRequest(type: "GetVideoSettings", data: [:], id: "init_video_settings")
         sendOBSRequest(type: "GetSourceFilterList", data: ["sourceName": "Pixel 10 Pro"], id: "init_source_filters")
+        sendOBSRequest(type: "GetInputList", data: [:], id: "init_check_rode_input")
         applyRodeLipSyncImmediate()
     }
 
     private func handleObsResponse(reqId: String, data: [String: Any]) {
+        if reqId == "init_check_rode_input", let inputs = data["inputs"] as? [[String: Any]] {
+            let hasRode = inputs.contains { ($0["inputName"] as? String) == "RØDE NT1 5th Gen" }
+            let devId = findRodeCaptureDevice()?.uniqueID ?? "default"
+            if !hasRode {
+                sendOBSRequest(type: "CreateInput", data: [
+                    "sceneName": "Сцена",
+                    "inputName": "RØDE NT1 5th Gen",
+                    "inputKind": "coreaudio_input_capture",
+                    "inputSettings": ["device_id": devId],
+                    "sceneItemEnabled": true
+                ], id: "create_rode_obs_input")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    self?.applyRodeLipSyncImmediate()
+                }
+            } else if devId != "default" {
+                sendOBSRequest(type: "SetInputSettings", data: [
+                    "inputName": "RØDE NT1 5th Gen",
+                    "inputSettings": ["device_id": devId],
+                    "overlay": true
+                ], id: "update_rode_obs_uid")
+            }
+            return
+        }
         if reqId == "live_preview_frame" {
             self.previewInFlight = false
             if let imgStr = data["imageData"] as? String,
@@ -1008,9 +1166,14 @@ final class StudioController: NSObject, ObservableObject, URLSessionWebSocketDel
 
         if enabled {
             try? FileManager.default.createDirectory(atPath: launchAgentsDir, withIntermediateDirectories: true)
-            let appPath = Bundle.main.bundlePath.hasSuffix(".app")
-                ? Bundle.main.bundlePath
-                : "\(NSHomeDirectory())/Desktop/PixelProCam/Mr. Pixel Camera.app"
+            let appPath: String = {
+                if FileManager.default.fileExists(atPath: "/Applications/Mr. Pixel Camera.app") {
+                    return "/Applications/Mr. Pixel Camera.app"
+                } else if Bundle.main.bundlePath.hasSuffix(".app") {
+                    return Bundle.main.bundlePath
+                }
+                return "\(NSHomeDirectory())/Desktop/PixelProCam/Mr. Pixel Camera.app"
+            }()
 
             let plistContent = """
             <?xml version="1.0" encoding="UTF-8"?>
@@ -1616,8 +1779,8 @@ final class StudioController: NSObject, ObservableObject, URLSessionWebSocketDel
 
     func openAudioMetersApp() {
         FileLogger.shared.log("AUDIO", "Opening Mr. Audio Meters.app")
-        let p1 = "\(NSHomeDirectory())/Desktop/PixelProCam/Mr. Audio Meters.app"
-        let p2 = "/Applications/Mr. Audio Meters.app"
+        let p1 = "/Applications/Mr. Audio Meters.app"
+        let p2 = "\(NSHomeDirectory())/Desktop/PixelProCam/Mr. Audio Meters.app"
         let target = FileManager.default.fileExists(atPath: p1) ? p1 : p2
         NSWorkspace.shared.open(URL(fileURLWithPath: target))
     }
@@ -1728,21 +1891,23 @@ final class StudioController: NSObject, ObservableObject, URLSessionWebSocketDel
         onStatusChangeForMenuBar?()
     }
 
-    func restorePixelBrightnessSyncIfBlackedOut() {
-        guard isBlackoutEnabled, FileManager.default.isExecutableFile(atPath: adbPath) else { return }
+    func shutdownStudioCleanly() {
+        statsTimer?.invalidate(); statsTimer = nil
+        reconnectTimer?.invalidate(); reconnectTimer = nil
+        aiFrameTimer?.invalidate(); aiFrameTimer = nil
+        previewTimer?.invalidate(); previewTimer = nil
+        stopDirectVuCapture()
+        webSocketTask?.cancel(with: .normalClosure, reason: nil)
+        webSocketTask = nil
+        guard isBlackoutEnabled, pixelConnected, FileManager.default.isExecutableFile(atPath: adbPath) else { return }
         isBlackoutEnabled = false
         let restoreCmd = "if [ -f /data/local/tmp/mrpixel_blackout.pid ]; then kill $(cat /data/local/tmp/mrpixel_blackout.pid) 2>/dev/null || true; rm -f /data/local/tmp/mrpixel_blackout.pid; fi; if [ -f /data/local/tmp/mrpixel_bright.env ]; then . /data/local/tmp/mrpixel_bright.env; settings put system screen_brightness_mode \"${SAVED_MODE:-1}\"; settings put system screen_brightness \"${SAVED_BRIGHT:-140}\"; rm -f /data/local/tmp/mrpixel_bright.env; else settings put system screen_brightness_mode 1; settings put system screen_brightness 140; fi"
         let task = Process()
         task.executableURL = URL(fileURLWithPath: adbPath)
         task.arguments = ["-s", pixelSerial, "shell", restoreCmd]
-        task.standardOutput = Pipe()
-        task.standardError = Pipe()
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
         try? task.run()
-        let deadline = Date().addingTimeInterval(1.2)
-        while task.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-        if task.isRunning { task.terminate() }
     }
 
     // MARK: - 7. Pixel 10 Pro Hardware ADB Commands
@@ -2695,8 +2860,8 @@ struct StudioPanelView: View {
                 StudioCard(
                     title: ctrl.tr("5. Аудио RØDE NT1 5th Gen (Родной APHEX DSP + Аппаратный Lip-Sync)", "5. RØDE NT1 5th Gen Audio (Native APHEX DSP + Hardware Lip-Sync)"),
                     icon: "mic.fill",
-                    accent: .green,
-                    trailingText: "Lip-Sync: +\(Int(ctrl.rodeLipSyncMs)) ms",
+                    accent: ctrl.rodeHardwareConnected ? .green : .orange,
+                    trailingText: (ctrl.rodeHardwareConnected ? "● USB • " : "○ USB ВЫКЛ • ") + "Lip-Sync: +\(Int(ctrl.rodeLipSyncMs)) ms",
                     isCollapsed: ctrl.collapsedCards.contains(5),
                     onToggleCollapse: { ctrl.toggleCardCollapsed(5) }
                 ) {
@@ -2705,8 +2870,10 @@ struct StudioPanelView: View {
                             IsolatedVuMeterBar(
                                 vuState: ctrl.vuState,
                                 isMuted: ctrl.isRodeMuted,
-                                isEnabled: ctrl.liveVuEnabled,
-                                placeholderText: ctrl.tr("VU-метр выкл (0% CPU) • Включите справа для теста уровня", "VU Meter OFF (0% CPU) • Toggle right to monitor levels")
+                                isEnabled: ctrl.liveVuEnabled && ctrl.rodeHardwareConnected,
+                                placeholderText: !ctrl.rodeHardwareConnected
+                                    ? ctrl.tr("RØDE NT1 5th Gen не подключён по USB — вставьте кабель микрофона", "RØDE NT1 5th Gen USB not connected — plug in mic")
+                                    : ctrl.tr("VU-метр выкл (0% CPU) • Включите справа для теста уровня", "VU Meter OFF (0% CPU) • Toggle right to monitor levels")
                             )
 
                             Toggle("VU", isOn: Binding(
@@ -3009,9 +3176,36 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
     var window: FloatingStudioPanel!
     var statusItem: NSStatusItem!
     let ctrl = StudioController()
+    private var isTerminating = false
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: ctrl.tr("Скрыть Mr. Pixel Camera", "Hide Mr. Pixel Camera"), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: ctrl.tr("Показать все", "Show All"), action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        appMenu.addItem(NSMenuItem.separator())
+        let qItem = NSMenuItem(title: ctrl.tr("Выйти из Mr. Pixel Camera", "Quit Mr. Pixel Camera"), action: #selector(menuQuit), keyEquivalent: "q")
+        qItem.target = self
+        appMenu.addItem(qItem)
+        appMenuItem.submenu = appMenu
+
+        let winMenuItem = NSMenuItem()
+        mainMenu.addItem(winMenuItem)
+        let winMenu = NSMenu(title: ctrl.tr("Окно", "Window"))
+        winMenu.addItem(withTitle: ctrl.tr("Свернуть", "Minimize"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        let closeItem = NSMenuItem(title: ctrl.tr("Закрыть и выйти", "Close & Quit"), action: #selector(menuQuit), keyEquivalent: "w")
+        closeItem.target = self
+        winMenu.addItem(closeItem)
+        winMenuItem.submenu = winMenu
+
+        NSApp.mainMenu = mainMenu
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
+        setupMainMenu()
 
         let contentView = StudioPanelView(ctrl: ctrl)
         let initH: CGFloat = ctrl.targetWindowHeight
@@ -3091,6 +3285,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
         ctrl.onWindowSizeChangeRequested = { [weak self] in
             self?.resizeWindowSmoothly()
         }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            self?.ctrl.setupCoreAudioRodeHotplug()
+            self?.ctrl.refreshRodeDirectConnectionAndVu()
+        }
     }
 
     func applyAlwaysOnTop(_ enabled: Bool) {
@@ -3117,12 +3315,26 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
         ctrl.scheduleSaveLastSetup()
     }
 
+    func windowWillClose(_ notification: Notification) {
+        menuQuit()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        performFastCleanup()
+    }
+
+    private func performFastCleanup() {
+        guard !isTerminating else { return }
+        isTerminating = true
         if let win = window {
             ctrl.savedWindowOrigin = win.frame.origin
         }
+        if let si = statusItem {
+            NSStatusBar.system.removeStatusItem(si)
+            statusItem = nil
+        }
         ctrl.saveLastSetupNow()
-        ctrl.restorePixelBrightnessSyncIfBlackedOut()
+        ctrl.shutdownStudioCleanly()
     }
 
     func resizeWindowSmoothly() {
@@ -3379,7 +3591,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
     @objc func menuReconnectCam() { ctrl.reconnectCameraAndVirtualCam() }
     @objc func menuRestartObs() { ctrl.restartObsEngine() }
     @objc func menuOpenSite() { ctrl.openAuthorWebsite() }
-    @objc func menuQuit() { NSApp.terminate(nil) }
+    @objc func menuQuit() {
+        performFastCleanup()
+        NSApp.terminate(nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { exit(0) }
+    }
 
     @objc func menuSelectLens(_ sender: NSMenuItem) {
         if let id = sender.representedObject as? String { ctrl.selectPhysicalLens(id) }
@@ -3397,7 +3613,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        return false
+        return true
     }
 }
 

@@ -1,7 +1,7 @@
 #!/bin/bash
 set -e
 
-echo "🎬 Installing Mr. Pixel Camera v2.2 + Mr. Audio Meters v2.6 for macOS (by mrmo.es)..."
+echo "🎬 Installing Mr. Pixel Camera v2.2.1 + Mr. Audio Meters v2.7 for macOS (by mrmo.es)..."
 
 REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
 OBS_LUT_DIR="$HOME/Library/Application Support/obs-studio/LUTs"
@@ -47,14 +47,17 @@ cat > "$CAM_BUNDLE/Contents/Info.plist" << 'EOF'
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Mr. Pixel Camera monitors your RØDE NT1 5th Gen microphone level directly for the live studio VU meter.</string>
 </dict>
 </plist>
 EOF
 
-echo "⚙️ Compiling Mr. Pixel Camera (SwiftUI + Apple Vision)..."
+echo "⚙️ Compiling Mr. Pixel Camera (SwiftUI + Apple Vision + CoreAudio)..."
 /usr/bin/swiftc -O "$REPO_DIR/macos/PixelProCamStudio.swift" \
     -o "$CAM_BUNDLE/Contents/MacOS/PixelProCamStudio" \
-    -framework Cocoa -framework SwiftUI -framework UniformTypeIdentifiers -framework Vision
+    -framework Cocoa -framework SwiftUI -framework UniformTypeIdentifiers -framework Vision \
+    -framework AVFoundation -framework CoreAudio -framework CoreMedia
 
 if [ -f "$REPO_DIR/bin/adb" ]; then
     cp -f "$REPO_DIR/bin/adb" "$CAM_BUNDLE/Contents/MacOS/adb"
@@ -88,9 +91,9 @@ cat > "$AUD_BUNDLE/Contents/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.6</string>
+    <string>2.7</string>
     <key>CFBundleVersion</key>
-    <string>26</string>
+    <string>27</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>
@@ -103,7 +106,7 @@ cat > "$AUD_BUNDLE/Contents/Info.plist" << 'EOF'
 </plist>
 EOF
 
-echo "⚙️ Compiling Mr. Audio Meters v2.6 (Accelerate vDSP + IOKit HID + ScreenCaptureKit + Carbon)..."
+echo "⚙️ Compiling Mr. Audio Meters v2.7 (AVCaptureSession + IOKit HID + ScreenCaptureKit + Carbon)..."
 /usr/bin/swiftc -O "$REPO_DIR/macos/MrAudioMeters.swift" \
     -o "$AUD_BUNDLE/Contents/MacOS/MrAudioMeters" \
     -framework Cocoa -framework SwiftUI -framework AVFoundation -framework CoreAudio \
@@ -114,12 +117,13 @@ codesign --force --deep --sign - "$AUD_BUNDLE" >/dev/null 2>&1 || true
 touch "$AUD_BUNDLE"
 echo "✅ Built: $AUD_BUNDLE"
 
-# 4. Sync both apps into /Applications (for Spotlight, Raycast & Launchpad!)
+# 4. Sync both apps into /Applications (single canonical copy — prevents duplicate LaunchServices bundles!)
 if [ -w "/Applications" ]; then
     rm -rf "/Applications/Mr. Pixel Camera.app" "/Applications/Mr. Audio Meters.app"
     ditto "$CAM_BUNDLE" "/Applications/Mr. Pixel Camera.app"
     ditto "$AUD_BUNDLE" "/Applications/Mr. Audio Meters.app"
-    echo "✅ Installed into /Applications: Mr. Pixel Camera.app & Mr. Audio Meters.app"
+    rm -rf "$CAM_BUNDLE" "$AUD_BUNDLE"
+    echo "✅ Installed cleanly into /Applications: Mr. Pixel Camera.app & Mr. Audio Meters.app"
 fi
 
 # 5. Ensure OBS WebSocket v5 server is enabled on port 4455 (local loopback)
