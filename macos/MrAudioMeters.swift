@@ -1353,7 +1353,7 @@ enum LoudnessTarget: String, CaseIterable {
     }
 }
 
-enum MeterLayoutMode: String, CaseIterable { case bar = "Bar", quad = "Quad" }
+enum MeterLayoutMode: String, CaseIterable { case bar = "Bar", quad = "Quad", voice = "Voice" }
 enum AudioSourceMode: String, CaseIterable { case microphone = "Mic", systemAudio = "System" }
 
 struct ColoredWaveSlice {
@@ -1385,6 +1385,7 @@ struct AudioMetersConfig: Codable {
     var showTargetCurve: Bool
     var showVocalZones: Bool
     var showRodeDrawer: Bool
+    var notchHudEnabled: Bool?
     var autoAdaptiveGuard: Bool
     var activeProfileId: String?
     var customProfiles: [RoomAudioProfile]
@@ -1447,6 +1448,21 @@ final class MeterStreamState: ObservableObject {
     var dominantFreqHz: Double = 0
     var dominantNote: String = "—"
     var isClipping: Bool = false
+
+    // Real-Time Voice Studio & Notch Dynamic Island Metrics
+    var orbPhase: Double = 0
+    var voicePitchHz: Double = 0
+    var voicePitchNote: String = "—"
+    var voicePitchHistory: [Float] = Array(repeating: -1, count: 96) // -1 = unvoiced/pause, 0...1 = 70...340 Hz log2
+    var voiceToneX: Float = 0.0        // -1 = boomy/muddy, 0 = radio sweet-spot, +1 = harsh/sibilant
+    var voiceLoudnessY: Float = -0.75  // -1 = too quiet, 0 = target LUFS, +1 = hot/clipping
+    var sweetSpotTrail: [(Float, Float)] = Array(repeating: (0, -0.75), count: 26)
+    var voiceWarmth: Float = 0.0       // 85...240 Hz chest resonance (0...1)
+    var voiceClarity: Float = 0.0      // 1.8...5.0 kHz speech intelligibility (0...1)
+    var voiceAirSib: Float = 0.0       // 5.5...11 kHz air / sibilance (0...1)
+    var notchBars: [Float] = Array(repeating: 0.06, count: 8)
+    var voiceCoachText: String = "Говорите в микрофон — прицел покажет баланс и дистанцию"
+    var voiceCoachState: Int = 0       // 0 = idle, 1 = sweet-spot green, 2 = adjust cyan, 3 = warn orange
 }
 
 // MARK: - Flagship Engine v2.6 (Mic + System Audio + RØDE HID + OBS RNNoise + Voice Check + A/B + RT60 + Global Mute)
@@ -1484,6 +1500,7 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
     @Published var showTargetCurve: Bool = true
     @Published var showVocalZones: Bool = true
     @Published var showRodeDrawer: Bool = true
+    @Published var notchHudEnabled: Bool = true
     @Published var windowOpacity: Double = 1.0
     @Published var lang: String = {
         let pref = Locale.preferredLanguages.first ?? "en"
@@ -1552,6 +1569,9 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
     var onOpacityChanged: ((Double) -> Void)?
     var onLayoutChanged: ((MeterLayoutMode, Bool) -> Void)?
     var onMuteStateChanged: ((Bool) -> Void)?
+    var onNotchHudChanged: ((Bool) -> Void)?
+    var onHideMainWindowToNotch: (() -> Void)?
+    var onMenuBarMeterTick: (() -> Void)?
     var isWindowVisible: (() -> Bool)?
     var savedWindowFrame: NSRect? = nil
 
@@ -1684,10 +1704,15 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
             }
         }
 
-        let isShot = CommandLine.arguments.contains("--screenshot") || CommandLine.arguments.contains("--screenshot-quad")
+        let isShot = CommandLine.arguments.contains("--screenshot") || CommandLine.arguments.contains("--screenshot-quad") || CommandLine.arguments.contains("--screenshot-voice")
         if isShot {
-            layoutMode = CommandLine.arguments.contains("--screenshot") ? .bar : .quad
-            showRodeDrawer = !CommandLine.arguments.contains("--screenshot")
+            if CommandLine.arguments.contains("--screenshot") {
+                layoutMode = .bar; showRodeDrawer = false
+            } else if CommandLine.arguments.contains("--screenshot-voice") {
+                layoutMode = .voice; showRodeDrawer = true
+            } else {
+                layoutMode = .quad; showRodeDrawer = true
+            }
             populateDemoVisualization()
         }
     }
@@ -1786,6 +1811,12 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
         showTargetCurve = c.showTargetCurve
         showVocalZones = c.showVocalZones
         showRodeDrawer = c.showRodeDrawer
+        if let nh = c.notchHudEnabled {
+            notchHudEnabled = nh
+        } else {
+            notchHudEnabled = true
+            layoutMode = .voice
+        }
         autoAdaptiveGuard = c.autoAdaptiveGuard
         activeProfileId = c.activeProfileId ?? ""
         customProfiles = c.customProfiles
@@ -1801,7 +1832,7 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
     }
 
     func scheduleSaveConfig() {
-        guard !CommandLine.arguments.contains("--screenshot") && !CommandLine.arguments.contains("--screenshot-quad") else { return }
+        guard !CommandLine.arguments.contains("--screenshot") && !CommandLine.arguments.contains("--screenshot-quad") && !CommandLine.arguments.contains("--screenshot-voice") else { return }
         saveWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in self?.saveConfigNow() }
         saveWorkItem = item
@@ -1809,7 +1840,7 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
     }
 
     func saveConfigNow() {
-        guard !CommandLine.arguments.contains("--screenshot") && !CommandLine.arguments.contains("--screenshot-quad") else { return }
+        guard !CommandLine.arguments.contains("--screenshot") && !CommandLine.arguments.contains("--screenshot-quad") && !CommandLine.arguments.contains("--screenshot-voice") else { return }
         let c = AudioMetersConfig(
             selectedDeviceUID: selectedDeviceUID, preferRode: preferRodeWhenAvailable,
             theme: theme.rawValue, layoutMode: layoutMode.rawValue,
@@ -1817,7 +1848,8 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
             showWaveform: showWaveform, showOscilloscope: showOscilloscope, showSpectrum: showSpectrum,
             showSpectrogram: showSpectrogram, showLoudness: showLoudness, showStereo: showStereo,
             showTargetCurve: showTargetCurve, showVocalZones: showVocalZones, showRodeDrawer: showRodeDrawer,
-            autoAdaptiveGuard: autoAdaptiveGuard, activeProfileId: activeProfileId, customProfiles: customProfiles,
+            notchHudEnabled: notchHudEnabled, autoAdaptiveGuard: autoAdaptiveGuard,
+            activeProfileId: activeProfileId, customProfiles: customProfiles,
             activeMicPresetId: activeMicPresetId, customMicPresets: customMicPresets,
             slotADsp: slotADsp, slotBDsp: slotBDsp, windowOpacity: windowOpacity, lang: lang,
             windowX: savedWindowFrame.map { Double($0.origin.x) }, windowY: savedWindowFrame.map { Double($0.origin.y) },
@@ -2207,6 +2239,11 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
 
     func setLayoutMode(_ mode: MeterLayoutMode) { layoutMode = mode; onLayoutChanged?(mode, showRodeDrawer); scheduleSaveConfig() }
     func toggleRodeDrawer() { showRodeDrawer.toggle(); onLayoutChanged?(layoutMode, showRodeDrawer); scheduleSaveConfig() }
+    func toggleNotchHud() { notchHudEnabled.toggle(); onNotchHudChanged?(notchHudEnabled); scheduleSaveConfig() }
+    func hideMainWindowToNotch() {
+        if !notchHudEnabled { notchHudEnabled = true; onNotchHudChanged?(true); scheduleSaveConfig() }
+        onHideMainWindowToNotch?()
+    }
     func setAlwaysOnTop(_ enabled: Bool) { alwaysOnTop = enabled; onAlwaysOnTopChanged?(enabled); scheduleSaveConfig() }
     func setOpacity(_ val: Double) { windowOpacity = val; onOpacityChanged?(val); scheduleSaveConfig() }
     func toggleFreeze() { isFrozen.toggle(); if isFrozen { stream.frozenSpectrum = stream.spectrumCurve }; stream.tick &+= 1 }
@@ -2709,6 +2746,122 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
         }
 
         liveRumbleDb = rumbleEstimate
+
+        // Real-Time Vocal Intelligence: HPS Fundamental Pitch + 2D Sweet-Spot + Liquid Orb + Notch Bars
+        let voicedActive = !isGlobalMuted && nextGateOpen && curRmsDb > -45.0
+        var hpsPitchHz: Double = 0
+        if voicedActive {
+            let kMin = max(2, Int(ceil(72.0 / Double(binHz))))
+            let kMax = min(halfN / 3 - 1, Int(floor(335.0 / Double(binHz))))
+            var bestScore: Float = 0
+            var bestK = 0
+            if kMin <= kMax {
+                for k in kMin...kMax {
+                    let p1 = mags[k] / normScale
+                    let p2 = mags[min(halfN - 1, k * 2)] / normScale
+                    let p3 = mags[min(halfN - 1, k * 3)] / normScale
+                    let score = p1 * powf(max(p2, 1e-11), 0.52) * powf(max(p3, 1e-11), 0.30)
+                    if score > bestScore { bestScore = score; bestK = k }
+                }
+            }
+            if bestK > 1 && bestScore > 1e-13 {
+                let a = logf(max(mags[bestK - 1], 1e-12))
+                let b = logf(max(mags[bestK], 1e-12))
+                let c = logf(max(mags[bestK + 1], 1e-12))
+                let denom = a - 2.0 * b + c
+                let delta = abs(denom) > 1e-6 ? max(-0.5, min(0.5, 0.5 * (a - c) / denom)) : 0.0
+                hpsPitchHz = (Double(bestK) + Double(delta)) * Double(binHz)
+            }
+        }
+
+        let warmRawDb = bandRawDb(85, 250)
+        let mudRawDb  = bandRawDb(110, 340)
+        let presRawDb = bandRawDb(1800, 4800)
+        let airRawDb  = bandRawDb(5500, 11000)
+
+        let normBand = { (db: Float, floor: Float, span: Float) -> Float in
+            max(0, min(1, (db - floor) / span))
+        }
+        let targetWarm = isGlobalMuted ? 0 : normBand(warmRawDb, -62, 42)
+        let targetClar = isGlobalMuted ? 0 : normBand(presRawDb, -68, 42)
+        let targetAir  = isGlobalMuted ? 0 : normBand(airRawDb, -74, 42)
+        stream.voiceWarmth  = stream.voiceWarmth * 0.72 + targetWarm * 0.28
+        stream.voiceClarity = stream.voiceClarity * 0.70 + targetClar * 0.30
+        stream.voiceAirSib  = stream.voiceAirSib * 0.68 + targetAir * 0.32
+
+        let energyDrive = isGlobalMuted ? 0.0 : Double(max(0.0, min(1.0, (curRmsDb + 52.0) / 38.0)))
+        stream.orbPhase += 0.038 + energyDrive * 0.11
+
+        var newPitchHist = stream.voicePitchHistory
+        newPitchHist.removeFirst()
+        if hpsPitchHz >= 70.0 && hpsPitchHz <= 345.0 {
+            let smPitch = stream.voicePitchHz > 65.0 ? (stream.voicePitchHz * 0.62 + hpsPitchHz * 0.38) : hpsPitchHz
+            stream.voicePitchHz = smPitch
+            stream.voicePitchNote = freqToNoteName(smPitch)
+            let pNorm = Float(max(0.0, min(1.0, log2(smPitch / 72.0) / log2(335.0 / 72.0))))
+            newPitchHist.append(pNorm)
+        } else {
+            stream.voicePitchHz = stream.voicePitchHz * 0.85
+            if stream.voicePitchHz < 65.0 { stream.voicePitchHz = 0; stream.voicePitchNote = "—" }
+            newPitchHist.append(-1.0)
+        }
+        stream.voicePitchHistory = newPitchHist
+
+        // 2D Sweet-Spot Coordinates & Smart Coaching
+        let targetLufs = loudnessTarget.lufs
+        let rawY = max(-1.0, min(1.0, (momLufs - targetLufs) / 14.0))
+        if voicedActive {
+            // Balanced broadcast speech typically has mudRawDb ~8..11 dB above presRawDb before tilt
+            let spectralTiltDiff = (presRawDb + 9.5) - mudRawDb + max(0, airRawDb - presRawDb + 4.0) * 0.6
+            let rawX = max(-1.0, min(1.0, spectralTiltDiff / 12.0))
+            stream.voiceToneX = stream.voiceToneX * 0.84 + rawX * 0.16
+            stream.voiceLoudnessY = stream.voiceLoudnessY * 0.80 + rawY * 0.20
+        } else {
+            stream.voiceLoudnessY = stream.voiceLoudnessY * 0.90 + (-0.82) * 0.10
+            stream.voiceToneX = stream.voiceToneX * 0.94
+        }
+        var newTrail = stream.sweetSpotTrail
+        newTrail.removeFirst()
+        newTrail.append((stream.voiceToneX, stream.voiceLoudnessY))
+        stream.sweetSpotTrail = newTrail
+
+        if isGlobalMuted {
+            stream.voiceCoachState = 3
+            stream.voiceCoachText = tr("🔇 Микрофон выключен (⌘⇧M — включить обратно)", "🔇 Microphone muted (⌘⇧M to unmute)")
+        } else if nextClipping {
+            stream.voiceCoachState = 3
+            stream.voiceCoachText = tr("⚠ Перегруз пиков! Чуть дальше от RØDE или убавьте Gain на 3 dB", "⚠ Peak clipping! Step back slightly or lower Gain by 3 dB")
+        } else if !voicedActive {
+            stream.voiceCoachState = 0
+            stream.voiceCoachText = rodeDsp.gateEnabled
+                ? tr("🛡 Гейт закрыт (\(Int(rodeDsp.gateThresholdDb)) dB) — фоновый шум отсечён", "🛡 Gate closed — background noise blocked")
+                : tr("🎙 Говорите в микрофон — прицел покажет баланс и дистанцию", "🎙 Speak into mic to see live balance & level")
+        } else if stream.voiceLoudnessY < -0.35 {
+            stream.voiceCoachState = 2
+            stream.voiceCoachText = tr("↔ Тиховато (\(Int(momLufs)) LUFS) — подвиньтесь ближе к RØDE или +Gain", "↔ Slightly quiet — move closer to RØDE or raise Gain")
+        } else if stream.voiceLoudnessY > 0.42 {
+            stream.voiceCoachState = 3
+            stream.voiceCoachText = tr("⚡ Слишком громко (\(Int(momLufs)) LUFS) — чуть дальше от микрофона", "⚡ Too hot — step back slightly from mic")
+        } else if stream.voiceToneX < -0.38 {
+            stream.voiceCoachState = 3
+            stream.voiceCoachText = tr("⚠ Много гула/бубнежа — включите HPF 150 Hz или убавьте Big Bottom", "⚠ Boomy low-end — enable 150Hz HPF or lower Big Bottom")
+        } else if stream.voiceToneX > 0.42 {
+            stream.voiceCoachState = 2
+            stream.voiceCoachText = tr("✨ Яркие «С-Ш» — говорите чуть мимо оси капсюля или убавьте Exciter", "✨ Sharp sibilance — speak slightly off-axis or lower Exciter")
+        } else {
+            stream.voiceCoachState = 1
+            stream.voiceCoachText = tr("✓ Идеальный бархатный радио-голос (\(String(format: "%.1f", stLufs)) LUFS)", "✓ Broadcast Sweet-Spot (\(String(format: "%.1f", stLufs)) LUFS)")
+        }
+
+        // 8 Silky Vocal Bars for MacBook Notch Dynamic Island & Menu Bar
+        let notchBandIdx = [6, 12, 19, 26, 33, 40, 47, 54]
+        var nextNotch = stream.notchBars
+        for i in 0..<8 {
+            let v = isGlobalMuted ? 0.04 : max(0.05, min(1.0, newCurve[notchBandIdx[i]] * 1.18))
+            nextNotch[i] = v > nextNotch[i] ? (nextNotch[i] * 0.30 + v * 0.70) : (nextNotch[i] * 0.72 + v * 0.28)
+        }
+        stream.notchBars = nextNotch
+
         stream.peakDb = curPeakDb; stream.peakHoldDb = nextPeakHold; stream.rmsDb = curRmsDb
         stream.momentaryLufs = momLufs; stream.shortTermLufs = stLufs; stream.integratedLufs = intLufs
         stream.dynamicsPlrDb = plr; stream.noiseFloorDb = noiseFloorEstimate; stream.isClipping = nextClipping
@@ -2719,8 +2872,11 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
             stream.spectrumCurve = newCurve; stream.spectrumPeaks = newPeaks; stream.coloredWave = newWave
             stream.oscilloscope = newOsc; stream.spectrogram = newSpec; stream.lufsHistory = newLufsHist; stream.stereoXY = newXY
         }
-        if isWindowVisible?() ?? true {
+        if (isWindowVisible?() ?? true) || notchHudEnabled {
             stream.tick &+= 1
+        }
+        if guardTick % 4 == 0 {
+            onMenuBarMeterTick?()
         }
     }
 
@@ -3019,6 +3175,26 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
         }
         for i in 0..<Self.lufsHistoryCount { let t = Float(i) * 0.16; stream.lufsHistory[i] = -16.5 + sin(t) * 3.2 + cos(t * 2.3) * 1.4 }
         for i in 0..<Self.stereoPointsCount { let a = Float(i) * 0.25; stream.stereoXY[i] = (sin(a * 1.7) * 0.22, cos(a) * 0.72) }
+
+        stream.orbPhase = 2.35
+        stream.voicePitchHz = 118.0
+        stream.voicePitchNote = "A#2"
+        stream.voiceWarmth = 0.72
+        stream.voiceClarity = 0.84
+        stream.voiceAirSib = 0.46
+        stream.voiceToneX = 0.06
+        stream.voiceLoudnessY = 0.04
+        stream.voiceCoachState = 1
+        stream.voiceCoachText = "✓ Идеальный бархатный радио-голос (-16.1 LUFS)"
+        stream.notchBars = [0.42, 0.76, 0.92, 0.68, 0.85, 0.64, 0.48, 0.30]
+        for i in 0..<26 {
+            let u = Float(i) / 25.0
+            stream.sweetSpotTrail[i] = (-0.22 * (1 - u) + 0.06 * u + 0.07 * sin(u * 6.0), -0.35 * (1 - u) + 0.04 * u + 0.06 * cos(u * 5.0))
+        }
+        for i in 0..<96 {
+            let t = Float(i) * 0.14
+            stream.voicePitchHistory[i] = (i % 28 < 4) ? -1.0 : (0.31 + 0.11 * sin(t) + 0.05 * cos(t * 2.4))
+        }
         stream.tick &+= 1
     }
 }
@@ -3029,8 +3205,8 @@ struct AudioMetersView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // ROW 1: Main Controls (Logo, Source Mic/System, Device, Bar/Quad, Voice Check, Scanners, Mute, RØDE DSP)
-            HStack(spacing: 6) {
+            // ROW 1: Main Controls (Logo, Source Mic/System, Device, Bar/Quad/Voice, Voice Check, Scanners, Notch, Mute, RØDE DSP)
+            HStack(spacing: 4.5) {
                 if let logoPath = Bundle.main.path(forResource: "mo_audio_logo", ofType: "png") ?? Bundle.main.path(forResource: "mo_logo", ofType: "png"),
                    let nsImg = NSImage(contentsOfFile: logoPath) {
                     Image(nsImage: nsImg).resizable().aspectRatio(contentMode: .fit).frame(width: 24, height: 24)
@@ -3063,14 +3239,16 @@ struct AudioMetersView: View {
                             Text(eng.activeDeviceName).font(.system(size: 10.5, weight: .semibold)).lineLimit(1)
                         }
                     }
-                    .menuStyle(.borderedButton).controlSize(.small).frame(maxWidth: 162)
+                    .menuStyle(.borderedButton).controlSize(.small).frame(maxWidth: 142)
                 }
 
-                // BAR / QUAD Switcher
+                // BAR / QUAD / VOICE Switcher
                 HStack(spacing: 1.5) {
-                    layoutPill("BAR",  active: eng.layoutMode == .bar)  { eng.setLayoutMode(.bar) }
+                    layoutPill("BAR", active: eng.layoutMode == .bar) { eng.setLayoutMode(.bar) }
                     layoutPill("QUAD", active: eng.layoutMode == .quad) { eng.setLayoutMode(.quad) }
+                    iconLayoutPill("sparkles", eng.tr("ГОЛОС", "VOICE"), active: eng.layoutMode == .voice) { eng.setLayoutMode(.voice) }
                 }
+                .fixedSize()
 
                 // 5s Room Noise Auto-Scan
                 Button(action: { eng.startNoiseAutoScan(fullWithVoice: false) }) {
@@ -3164,6 +3342,36 @@ struct AudioMetersView: View {
                 .buttonStyle(.plain)
 
                 Spacer(minLength: 4)
+
+                // MacBook Notch Dynamic Island Toggle + Collapse-to-Notch!
+                HStack(spacing: 2) {
+                    Button(action: { eng.toggleNotchHud() }) {
+                        HStack(spacing: 3) {
+                            Image(systemName: "menubar.dock.rectangle")
+                            Text(eng.tr("Чёлка", "Notch"))
+                        }
+                        .font(.system(size: 9.5, weight: .bold))
+                        .padding(.horizontal, 6.5).padding(.vertical, 4)
+                        .background(eng.notchHudEnabled ? Color.cyan.opacity(0.24) : Color.white.opacity(0.08))
+                        .foregroundColor(eng.notchHudEnabled ? .cyan : .secondary)
+                        .cornerRadius(5)
+                    }
+                    .buttonStyle(.plain)
+                    .help(eng.tr("Dynamic Island вокруг чёлки MacBook (невидим при демонстрации экрана; клик слева = Mute, справа = окно)", "Dynamic Island voice wave around MacBook Notch"))
+
+                    if eng.notchHudEnabled {
+                        Button(action: { eng.hideMainWindowToNotch() }) {
+                            Image(systemName: "arrow.up.and.line.horizontal.and.arrow.down")
+                                .font(.system(size: 9, weight: .bold))
+                                .padding(.horizontal, 5).padding(.vertical, 4.5)
+                                .background(Color.cyan.opacity(0.15))
+                                .foregroundColor(.cyan)
+                                .cornerRadius(5)
+                        }
+                        .buttonStyle(.plain)
+                        .help(eng.tr("Скрыть большое окно — оставить только живую волну в чёлке MacBook (клик по чёлке вернёт окно)", "Hide main window and keep only Notch Dynamic Island active"))
+                    }
+                }
 
                 // Global Hardware Mute Button (⌘⇧M)
                 Button(action: { eng.toggleGlobalMute() }) {
@@ -3414,7 +3622,7 @@ struct AudioMetersView: View {
             // METERS WORKSPACE (Dedicated Leaf NSHostingView: Zero Outer AppKit NSSlider Layout!)
             HostedMetersWorkspace(eng: eng, stream: eng.stream)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .frame(minHeight: eng.layoutMode == .quad ? 286 : 115)
+                .frame(minHeight: eng.layoutMode == .bar ? 115 : 286)
 
             if eng.showRodeDrawer {
                 hairlineH
@@ -3429,23 +3637,23 @@ struct AudioMetersView: View {
 
     private func layoutPill(_ label: String, active: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(label).font(.system(size: 9.5, weight: .heavy, design: .monospaced))
-                .padding(.horizontal, 6.5).padding(.vertical, 4)
+            Text(label).font(.system(size: 9.5, weight: .heavy, design: .monospaced)).lineLimit(1)
+                .padding(.horizontal, 6).padding(.vertical, 4)
                 .background(active ? Color.white.opacity(0.20) : Color.white.opacity(0.05))
                 .foregroundColor(active ? .white : .secondary).cornerRadius(4.5)
-        }.buttonStyle(.plain)
+        }.buttonStyle(.plain).fixedSize()
     }
 
     private func iconLayoutPill(_ icon: String, _ label: String, active: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 3) {
                 Image(systemName: icon).font(.system(size: 8.5, weight: .bold))
-                Text(label).font(.system(size: 9.5, weight: .bold))
+                Text(label).font(.system(size: 9.5, weight: .bold)).lineLimit(1)
             }
-            .padding(.horizontal, 6.5).padding(.vertical, 4)
+            .padding(.horizontal, 6).padding(.vertical, 4)
             .background(active ? eng.theme.primary.opacity(0.24) : Color.white.opacity(0.05))
             .foregroundColor(active ? eng.theme.primary : .secondary).cornerRadius(4.5)
-        }.buttonStyle(.plain)
+        }.buttonStyle(.plain).fixedSize()
     }
 
     @ViewBuilder
@@ -3543,7 +3751,10 @@ struct MetersWorkspaceView: View {
     var body: some View {
         let _ = stream.tick
         Group {
-            if eng.layoutMode == .bar {
+            if eng.layoutMode == .voice {
+                VoiceCoachWorkspaceView(eng: eng, stream: stream)
+                    .frame(minHeight: 286)
+            } else if eng.layoutMode == .bar {
                 HStack(spacing: 0) {
                     if eng.showWaveform {
                         meterCell("WAVEFORM", badge: eng.rodeDsp.gateEnabled && eng.sourceMode == .microphone ? (eng.isGateOpen ? "GATE OPEN" : "GATE CLOSED") : "MULTI-BAND") {
@@ -3626,6 +3837,530 @@ struct MetersWorkspaceView: View {
                 .padding(.horizontal, 7).padding(.top, 4)
                 .allowsHitTesting(false)
             }
+    }
+}
+
+// MARK: - Beautiful & Useful "ГОЛОС" Studio Workspace (Liquid Siri Orb + 2D Sweet-Spot Radar + Pitch Register)
+struct VoiceCoachWorkspaceView: View {
+    @ObservedObject var eng: AudioAnalyzerEngine
+    @ObservedObject var stream: MeterStreamState
+
+    private var hairlineV: some View { Rectangle().fill(Color.white.opacity(0.08)).frame(width: 0.6) }
+
+    var body: some View {
+        let _ = stream.tick
+        HStack(spacing: 0) {
+            // 1. LEFT: 2D Radio Voice Sweet-Spot Radar + Smart Vocal Coach
+            VoiceSweetSpotRadarCanvas(eng: eng, stream: stream)
+                .frame(width: 292)
+
+            hairlineV
+
+            // 2. CENTER: Liquid Plasma Voice Orb + Silk Ribbons + RØDE Gate Halo
+            LiquidVoiceOrbCanvas(eng: eng, stream: stream)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            hairlineV
+
+            // 3. RIGHT: Fundamental Voice Pitch Trail & Timbre Balance
+            VoicePitchRegisterCanvas(eng: eng, stream: stream)
+                .frame(width: 298)
+        }
+    }
+}
+
+struct VoiceSweetSpotRadarCanvas: View {
+    @ObservedObject var eng: AudioAnalyzerEngine
+    @ObservedObject var stream: MeterStreamState
+
+    private var coachAccent: Color {
+        switch stream.voiceCoachState {
+        case 1: return Color(red: 0.28, green: 0.96, blue: 0.65)
+        case 2: return Color(red: 0.35, green: 0.86, blue: 1.00)
+        case 3: return Color(red: 1.00, green: 0.56, blue: 0.24)
+        default: return Color.white.opacity(0.55)
+        }
+    }
+
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width
+            let h = size.height
+            let radarTop: CGFloat = 24
+            let radarBot: CGFloat = h - 34
+            let rH = max(60, radarBot - radarTop)
+            let cx = w * 0.5
+            let cy = radarTop + rH * 0.5
+            let rx = min(w * 0.41, rH * 0.44)
+            let ry = min(rH * 0.42, w * 0.40)
+
+            // Outer & inner target rings
+            for scale: CGFloat in [1.0, 0.66, 0.34] {
+                let rect = CGRect(x: cx - rx * scale, y: cy - ry * scale, width: rx * 2 * scale, height: ry * 2 * scale)
+                ctx.stroke(Path(ellipseIn: rect), with: .color(Color.white.opacity(scale == 0.34 ? 0.16 : 0.07)), lineWidth: 0.8)
+            }
+
+            // Sweet-Spot Emerald Bullseye Zone
+            let sweetRect = CGRect(x: cx - rx * 0.36, y: cy - ry * 0.34, width: rx * 0.72, height: ry * 0.68)
+            ctx.fill(Path(ellipseIn: sweetRect), with: .color(Color.green.opacity(0.11)))
+            ctx.stroke(Path(ellipseIn: sweetRect), with: .color(Color.green.opacity(0.50)), style: StrokeStyle(lineWidth: 1.0, dash: [4, 3]))
+
+            // Crosshairs
+            var ch = Path()
+            ch.move(to: CGPoint(x: cx - rx * 1.06, y: cy)); ch.addLine(to: CGPoint(x: cx + rx * 1.06, y: cy))
+            ch.move(to: CGPoint(x: cx, y: cy - ry * 1.06)); ch.addLine(to: CGPoint(x: cx, y: cy + ry * 1.06))
+            ctx.stroke(ch, with: .color(Color.white.opacity(0.08)), lineWidth: 0.7)
+
+            // Quadrant & Axis Labels
+            let axisFont = Font.system(size: 7.5, weight: .bold, design: .monospaced)
+            ctx.draw(Text(eng.tr("ГРОМКО", "LOUD")).font(axisFont).foregroundColor(.white.opacity(0.35)), at: CGPoint(x: cx, y: radarTop + 7))
+            ctx.draw(Text(eng.tr("ТИХО", "QUIET")).font(axisFont).foregroundColor(.white.opacity(0.35)), at: CGPoint(x: cx, y: radarBot - 5))
+            ctx.draw(Text(eng.tr("БУБНЁЖ", "BOOMY")).font(axisFont).foregroundColor(.orange.opacity(0.55)), at: CGPoint(x: 28, y: cy - 8))
+            ctx.draw(Text(eng.tr("РЕЗКО", "BRIGHT")).font(axisFont).foregroundColor(.cyan.opacity(0.55)), at: CGPoint(x: w - 26, y: cy - 8))
+            ctx.draw(Text(eng.tr("РАДИО", "SWEET")).font(.system(size: 7, weight: .heavy, design: .monospaced)).foregroundColor(.green.opacity(0.55)), at: CGPoint(x: cx, y: cy + ry * 0.22))
+
+            // Smooth Glowing Comet Trail
+            let trail = stream.sweetSpotTrail
+            if trail.count > 1 {
+                for i in 1..<trail.count {
+                    let frac = CGFloat(i) / CGFloat(trail.count - 1)
+                    let p0 = CGPoint(x: cx + CGFloat(trail[i - 1].0) * rx, y: cy - CGFloat(trail[i - 1].1) * ry)
+                    let p1 = CGPoint(x: cx + CGFloat(trail[i].0) * rx, y: cy - CGFloat(trail[i].1) * ry)
+                    var seg = Path(); seg.move(to: p0); seg.addLine(to: p1)
+                    ctx.stroke(seg, with: .color(coachAccent.opacity(0.08 + 0.58 * Double(frac))), style: StrokeStyle(lineWidth: 1.0 + 2.6 * frac, lineCap: .round))
+                }
+            }
+
+            // Live Cursor Orb
+            let curX = cx + CGFloat(stream.voiceToneX) * rx
+            let curY = cy - CGFloat(stream.voiceLoudnessY) * ry
+            ctx.fill(Path(ellipseIn: CGRect(x: curX - 11, y: curY - 11, width: 22, height: 22)), with: .color(coachAccent.opacity(0.24)))
+            ctx.fill(Path(ellipseIn: CGRect(x: curX - 5.5, y: curY - 5.5, width: 11, height: 11)), with: .color(coachAccent))
+            ctx.fill(Path(ellipseIn: CGRect(x: curX - 2.2, y: curY - 2.2, width: 4.4, height: 4.4)), with: .color(.white))
+        }
+        .overlay(alignment: .top) {
+            HStack {
+                Text(eng.tr("ПРИЦЕЛ РАДИО-ГОЛОСА", "VOICE SWEET-SPOT"))
+                    .font(.system(size: 8, weight: .bold, design: .monospaced)).foregroundColor(.white.opacity(0.45))
+                Spacer()
+                Text("ЦЕЛЬ \(Int(eng.loudnessTarget.lufs)) LUFS")
+                    .font(.system(size: 8, weight: .bold, design: .monospaced)).foregroundColor(eng.theme.primary.opacity(0.88))
+            }
+            .padding(.horizontal, 8).padding(.top, 5).allowsHitTesting(false)
+        }
+        .overlay(alignment: .bottom) {
+            HStack(spacing: 5) {
+                Circle().fill(coachAccent).frame(width: 6, height: 6)
+                Text(stream.voiceCoachText)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(coachAccent)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 8).padding(.vertical, 5)
+            .background(Color.white.opacity(0.045))
+            .cornerRadius(5)
+            .padding(.horizontal, 7).padding(.bottom, 6)
+            .allowsHitTesting(false)
+        }
+    }
+}
+
+struct LiquidVoiceOrbCanvas: View {
+    @ObservedObject var eng: AudioAnalyzerEngine
+    @ObservedObject var stream: MeterStreamState
+
+    private func buildHarmonicOrbPath(cx: CGFloat, cy: CGFloat, baseR: CGFloat, amp: CGFloat, phase: Double, warm: Double, clar: Double, air: Double, seed: Double) -> Path {
+        let ptsCount = 72
+        var pts: [CGPoint] = []
+        pts.reserveCapacity(ptsCount)
+        for i in 0..<ptsCount {
+            let a = Double(i) / Double(ptsCount) * 2.0 * .pi
+            let w1 = sin(a * 2.0 + phase * 1.1 + seed) * (0.04 + warm * 0.14)
+            let w2 = cos(a * 3.0 - phase * 1.45 + seed * 1.7) * (0.03 + clar * 0.12)
+            let w3 = sin(a * 5.0 + phase * 2.1 - seed * 0.8) * (0.015 + air * 0.085)
+            let r = baseR * (1.0 + amp * 0.30 + CGFloat(w1 + w2 + w3))
+            pts.append(CGPoint(x: cx + CGFloat(cos(a)) * r, y: cy + CGFloat(sin(a)) * r))
+        }
+        var path = Path()
+        guard !pts.isEmpty else { return path }
+        let firstMid = CGPoint(x: (pts[ptsCount - 1].x + pts[0].x) * 0.5, y: (pts[ptsCount - 1].y + pts[0].y) * 0.5)
+        path.move(to: firstMid)
+        for i in 0..<ptsCount {
+            let next = pts[(i + 1) % ptsCount]
+            let mid = CGPoint(x: (pts[i].x + next.x) * 0.5, y: (pts[i].y + next.y) * 0.5)
+            path.addQuadCurve(to: mid, control: pts[i])
+        }
+        path.closeSubpath()
+        return path
+    }
+
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width; let h = size.height
+            let cx = w * 0.5; let cy = h * 0.51
+            let minDim = min(w, h)
+            let warm = Double(stream.voiceWarmth)
+            let clar = Double(stream.voiceClarity)
+            let air  = Double(stream.voiceAirSib)
+            let ph   = stream.orbPhase
+            let rmsLin = CGFloat(max(0.0, min(1.0, (stream.rmsDb + 54.0) / 42.0)))
+            let muted = eng.isGlobalMuted
+
+            // 1. Ambient Aurora Glow behind the Orb
+            let glowR = minDim * (0.42 + rmsLin * 0.16)
+            let auraCol1 = muted ? Color.red.opacity(0.22) : Color(red: 0.18 + warm * 0.72, green: 0.52 + clar * 0.38, blue: 0.95 - warm * 0.35).opacity(0.22)
+            ctx.fill(
+                Path(ellipseIn: CGRect(x: cx - glowR, y: cy - glowR, width: glowR * 2, height: glowR * 2)),
+                with: .radialGradient(Gradient(colors: [auraCol1, Color.purple.opacity(0.08), .clear]), center: CGPoint(x: cx, y: cy), startRadius: 4, endRadius: glowR)
+            )
+
+            // 2. Three Flowing Siri / Apple Silk Sine Ribbons across full width
+            let ribbonSpecs: [(Double, Double, Color, CGFloat)] = [
+                (1.6, warm * 26.0 + 4.0, Color(red: 1.00, green: 0.64, blue: 0.20).opacity(muted ? 0.10 : 0.32), 1.8),
+                (2.5, clar * 30.0 + 5.0, Color(red: 0.24, green: 0.90, blue: 1.00).opacity(muted ? 0.10 : 0.38), 2.0),
+                (3.7, air  * 22.0 + 3.0, Color(red: 0.76, green: 0.42, blue: 1.00).opacity(muted ? 0.10 : 0.30), 1.5)
+            ]
+            let steps = 84
+            for (idx, spec) in ribbonSpecs.enumerated() {
+                var rPath = Path()
+                let idxD = Double(idx)
+                let phaseShift = ph * (1.1 + idxD * 0.35) + idxD * 1.2
+                for s in 0...steps {
+                    let u = Double(s) / Double(steps)
+                    let x = CGFloat(u) * w
+                    let env = Foundation.sin(u * Double.pi)
+                    let angle: Double = u * Double.pi * 2.0 * spec.0 + phaseShift
+                    let wave = Foundation.sin(angle)
+                    let y = cy + CGFloat(wave * spec.1 * env)
+                    if s == 0 { rPath.move(to: CGPoint(x: x, y: y)) } else { rPath.addLine(to: CGPoint(x: x, y: y)) }
+                }
+                ctx.stroke(rPath, with: .color(spec.2), lineWidth: spec.3)
+            }
+
+            // 3. RØDE Hardware Noise Gate Threshold Ring
+            if eng.rodeDsp.gateEnabled && eng.sourceMode == .microphone {
+                let gateNorm = CGFloat(max(0.14, min(0.65, (Float(eng.rodeDsp.gateThresholdDb) + 60.0) / 48.0)))
+                let gateR = minDim * (0.19 + gateNorm * 0.15)
+                let gateOpen = eng.isGateOpen && !muted
+                let gateColor = muted ? Color.red.opacity(0.45) : (gateOpen ? Color.green.opacity(0.55) : Color.orange.opacity(0.42))
+                ctx.stroke(
+                    Path(ellipseIn: CGRect(x: cx - gateR, y: cy - gateR, width: gateR * 2, height: gateR * 2)),
+                    with: .color(gateColor),
+                    style: StrokeStyle(lineWidth: 1.1, dash: [5, 4])
+                )
+            }
+
+            // 4. Multi-Layer Liquid Harmonic Voice Orb
+            let baseR = minDim * 0.215
+            let outerOrb = buildHarmonicOrbPath(cx: cx, cy: cy, baseR: baseR * 1.14, amp: rmsLin, phase: ph, warm: warm, clar: clar, air: air, seed: 0.0)
+            let midOrb   = buildHarmonicOrbPath(cx: cx, cy: cy, baseR: baseR * 0.94, amp: rmsLin * 0.85, phase: -ph * 0.85, warm: clar, clar: warm, air: air, seed: 1.9)
+            let innerOrb = buildHarmonicOrbPath(cx: cx, cy: cy, baseR: baseR * 0.66, amp: rmsLin * 0.60, phase: ph * 1.3, warm: warm, clar: clar, air: air, seed: 3.4)
+
+            let cWarm = muted ? Color.red : Color(red: 1.00, green: 0.58, blue: 0.18)
+            let cClar = muted ? Color(red: 0.8, green: 0.1, blue: 0.2) : Color(red: 0.20, green: 0.92, blue: 0.98)
+            let cAir  = muted ? Color(red: 0.5, green: 0.05, blue: 0.15) : Color(red: 0.68, green: 0.38, blue: 1.00)
+
+            ctx.fill(
+                outerOrb,
+                with: .linearGradient(
+                    Gradient(colors: [cWarm.opacity(0.32 + warm * 0.30), cClar.opacity(0.30 + clar * 0.30), cAir.opacity(0.28 + air * 0.25)]),
+                    startPoint: CGPoint(x: cx - baseR, y: cy + baseR),
+                    endPoint: CGPoint(x: cx + baseR, y: cy - baseR)
+                )
+            )
+            ctx.stroke(outerOrb, with: .color(cClar.opacity(0.75)), lineWidth: 1.6)
+
+            ctx.fill(
+                midOrb,
+                with: .linearGradient(
+                    Gradient(colors: [cClar.opacity(0.48), cAir.opacity(0.38), cWarm.opacity(0.44)]),
+                    startPoint: CGPoint(x: cx - baseR * 0.8, y: cy - baseR * 0.8),
+                    endPoint: CGPoint(x: cx + baseR * 0.8, y: cy + baseR * 0.8)
+                )
+            )
+            ctx.stroke(midOrb, with: .color(Color.white.opacity(0.45)), lineWidth: 1.1)
+
+            ctx.fill(
+                innerOrb,
+                with: .radialGradient(
+                    Gradient(colors: [Color.white.opacity(muted ? 0.35 : 0.88), cClar.opacity(0.55), .clear]),
+                    center: CGPoint(x: cx - baseR * 0.12, y: cy - baseR * 0.14),
+                    startRadius: 2,
+                    endRadius: baseR * 0.72
+                )
+            )
+        }
+        .overlay(alignment: .top) {
+            HStack {
+                Text(eng.tr("ЖИВАЯ СФЕРА ГОЛОСА • RØDE APHEX", "LIQUID VOICE ORB • RØDE APHEX"))
+                    .font(.system(size: 8, weight: .bold, design: .monospaced)).foregroundColor(.white.opacity(0.45))
+                Spacer()
+                HStack(spacing: 6) {
+                    if eng.rodeDsp.gateEnabled && eng.sourceMode == .microphone {
+                        Text(eng.isGateOpen && !eng.isGlobalMuted ? "● GATE OPEN" : "○ GATE CLOSED")
+                            .font(.system(size: 8, weight: .heavy, design: .monospaced))
+                            .foregroundColor(eng.isGateOpen && !eng.isGlobalMuted ? .green : .orange)
+                    }
+                    Text(String(format: "%.1f LUFS", stream.shortTermLufs))
+                        .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
+                        .foregroundColor(abs(stream.shortTermLufs - eng.loudnessTarget.lufs) <= 3.0 ? .green : eng.theme.primary)
+                }
+            }
+            .padding(.horizontal, 10).padding(.top, 5).allowsHitTesting(false)
+        }
+        .overlay(alignment: .bottom) {
+            HStack(spacing: 14) {
+                orbStatPill(eng.tr("БАРХАТ / ГРУДЬ", "WARMTH"), pct: Int((stream.voiceWarmth * 100).rounded()), color: Color(red: 1.0, green: 0.65, blue: 0.22))
+                orbStatPill(eng.tr("ЧЁТКОСТЬ РЕЧИ", "CLARITY"), pct: Int((stream.voiceClarity * 100).rounded()), color: Color(red: 0.25, green: 0.92, blue: 0.98))
+                orbStatPill(eng.tr("ВОЗДУХ", "AIR"), pct: Int((stream.voiceAirSib * 100).rounded()), color: Color(red: 0.76, green: 0.48, blue: 1.0))
+            }
+            .padding(.bottom, 7).allowsHitTesting(false)
+        }
+    }
+
+    private func orbStatPill(_ title: String, pct: Int, color: Color) -> some View {
+        HStack(spacing: 4) {
+            Circle().fill(color).frame(width: 5, height: 5)
+            Text(title).font(.system(size: 7.5, weight: .bold, design: .monospaced)).foregroundColor(.white.opacity(0.5))
+            Text("\(pct)%").font(.system(size: 8.5, weight: .heavy, design: .monospaced)).foregroundColor(color)
+        }
+        .padding(.horizontal, 7).padding(.vertical, 3)
+        .background(Color.black.opacity(0.42))
+        .cornerRadius(4)
+    }
+}
+
+struct VoicePitchRegisterCanvas: View {
+    @ObservedObject var eng: AudioAnalyzerEngine
+    @ObservedObject var stream: MeterStreamState
+
+    private func normHz(_ hz: Double) -> CGFloat {
+        CGFloat(max(0.0, min(1.0, log2(hz / 72.0) / log2(335.0 / 72.0))))
+    }
+
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width
+            let topPad: CGFloat = 24
+            let botPad: CGFloat = 46
+            let plotH = max(50, size.height - topPad - botPad)
+
+            // Shaded Broadcast Chest Register (85 Hz ... 165 Hz)
+            let y165 = topPad + plotH * (1.0 - normHz(165.0))
+            let y85  = topPad + plotH * (1.0 - normHz(85.0))
+            ctx.fill(Path(CGRect(x: 0, y: y165, width: w, height: max(4, y85 - y165))), with: .color(Color.green.opacity(0.08)))
+            ctx.draw(
+                Text(eng.tr("ГРУДНОЙ РЕГИСТР 85–165 Hz", "CHEST REGISTER 85–165 Hz"))
+                    .font(.system(size: 7, weight: .bold, design: .monospaced))
+                    .foregroundColor(.green.opacity(0.55)),
+                at: CGPoint(x: w - 68, y: y165 + 8)
+            )
+
+            // Frequency Reference Lines
+            for hz in [90.0, 130.0, 190.0, 280.0] {
+                let y = topPad + plotH * (1.0 - normHz(hz))
+                var g = Path(); g.move(to: CGPoint(x: 0, y: y)); g.addLine(to: CGPoint(x: w, y: y))
+                ctx.stroke(g, with: .color(Color.white.opacity(0.055)), lineWidth: 0.6)
+                ctx.draw(
+                    Text("\(Int(hz))Hz").font(.system(size: 7, weight: .medium, design: .monospaced)).foregroundColor(.white.opacity(0.32)),
+                    at: CGPoint(x: 18, y: y - 5)
+                )
+            }
+
+            // Smooth Voiced Pitch Melody Segments (breaks cleanly on unvoiced breaths!)
+            let hist = stream.voicePitchHistory
+            let n = hist.count
+            if n > 1 {
+                let dx = w / CGFloat(n - 1)
+                var seg = Path()
+                var inSeg = false
+                var lastPt: CGPoint = .zero
+                for i in 0..<n {
+                    let v = hist[i]
+                    if v >= 0 {
+                        let pt = CGPoint(x: CGFloat(i) * dx, y: topPad + plotH * (1.0 - CGFloat(v)))
+                        if !inSeg {
+                            seg.move(to: pt)
+                            inSeg = true
+                        } else {
+                            let mid = CGPoint(x: (lastPt.x + pt.x) * 0.5, y: (lastPt.y + pt.y) * 0.5)
+                            seg.addQuadCurve(to: mid, control: lastPt)
+                        }
+                        lastPt = pt
+                    } else if inSeg {
+                        seg.addLine(to: lastPt)
+                        ctx.stroke(seg, with: .color(eng.theme.primary.opacity(0.28)), style: StrokeStyle(lineWidth: 5.0, lineCap: .round))
+                        ctx.stroke(seg, with: .color(eng.theme.primary), style: StrokeStyle(lineWidth: 2.0, lineCap: .round))
+                        seg = Path()
+                        inSeg = false
+                    }
+                }
+                if inSeg {
+                    seg.addLine(to: lastPt)
+                    ctx.stroke(seg, with: .color(eng.theme.primary.opacity(0.28)), style: StrokeStyle(lineWidth: 5.0, lineCap: .round))
+                    ctx.stroke(seg, with: .color(eng.theme.primary), style: StrokeStyle(lineWidth: 2.0, lineCap: .round))
+                    ctx.fill(Path(ellipseIn: CGRect(x: lastPt.x - 3.5, y: lastPt.y - 3.5, width: 7, height: 7)), with: .color(.white))
+                }
+            }
+        }
+        .overlay(alignment: .top) {
+            HStack {
+                Text(eng.tr("ИНТОНАЦИЯ (PITCH)", "PITCH MELODY"))
+                    .font(.system(size: 8, weight: .bold, design: .monospaced)).foregroundColor(.white.opacity(0.45))
+                Spacer()
+                Text(stream.voicePitchHz > 65 ? String(format: "%.0f Hz • %@", stream.voicePitchHz, stream.voicePitchNote) : "— Hz")
+                    .font(.system(size: 9, weight: .heavy, design: .monospaced)).foregroundColor(eng.theme.primary)
+            }
+            .padding(.horizontal, 8).padding(.top, 5).allowsHitTesting(false)
+        }
+        .overlay(alignment: .bottom) {
+            HStack(spacing: 6) {
+                miniTimbreBar(eng.tr("ГРУДЬ", "BODY"), val: stream.voiceWarmth, col: Color(red: 1.0, green: 0.64, blue: 0.20))
+                miniTimbreBar(eng.tr("ДИКЦИЯ", "PRES"), val: stream.voiceClarity, col: Color(red: 0.25, green: 0.92, blue: 0.98))
+                miniTimbreBar(eng.tr("ВОЗДУХ", "AIR"), val: stream.voiceAirSib, col: Color(red: 0.76, green: 0.45, blue: 1.0))
+            }
+            .padding(.horizontal, 8).padding(.bottom, 7).allowsHitTesting(false)
+        }
+    }
+
+    private func miniTimbreBar(_ lbl: String, val: Float, col: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2.5) {
+            HStack {
+                Text(lbl).font(.system(size: 7, weight: .bold, design: .monospaced)).foregroundColor(.secondary)
+                Spacer(minLength: 0)
+            }
+            GeometryReader { g in
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 2).fill(Color.white.opacity(0.08))
+                    RoundedRectangle(cornerRadius: 2).fill(col).frame(width: max(2, g.size.width * CGFloat(max(0, min(1, val)))))
+                }
+            }.frame(height: 4.5)
+        }
+        .padding(.horizontal, 6).padding(.vertical, 4)
+        .background(Color.white.opacity(0.04)).cornerRadius(4)
+    }
+}
+
+// MARK: - MacBook Notch Dynamic Island Voice HUD (Invisible on Screen Share!)
+final class NotchVoiceIslandPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+struct NotchVoiceIslandView: View {
+    @ObservedObject var eng: AudioAnalyzerEngine
+    @ObservedObject var stream: MeterStreamState
+    let hasHardwareNotch: Bool
+    let notchGapWidth: CGFloat
+    let leftWingWidth: CGFloat
+    let rightWingWidth: CGFloat
+    let onToggleWindow: () -> Void
+
+    private static let barPalette: [Color] = [
+        Color(red: 1.00, green: 0.45, blue: 0.32),
+        Color(red: 1.00, green: 0.72, blue: 0.22),
+        Color(red: 0.35, green: 0.96, blue: 0.68),
+        Color(red: 0.22, green: 0.92, blue: 1.00),
+        Color(red: 0.28, green: 0.76, blue: 1.00),
+        Color(red: 0.55, green: 0.54, blue: 1.00),
+        Color(red: 0.78, green: 0.44, blue: 1.00),
+        Color(red: 0.98, green: 0.42, blue: 0.82)
+    ]
+
+    private func islandPath(in size: CGSize) -> Path {
+        let w = size.width; let h = size.height
+        if !hasHardwareNotch {
+            return Path(roundedRect: CGRect(x: 2, y: 2, width: w - 4, height: h - 4), cornerRadius: (h - 4) * 0.5)
+        }
+        // True Apple Dynamic Island S-curve top ears flush with screen top (y = 0)
+        let ear: CGFloat = 10
+        let botR: CGFloat = 14
+        var p = Path()
+        p.move(to: CGPoint(x: 0, y: 0))
+        p.addQuadCurve(to: CGPoint(x: ear, y: ear), control: CGPoint(x: ear, y: 0))
+        p.addLine(to: CGPoint(x: ear, y: h - botR))
+        p.addQuadCurve(to: CGPoint(x: ear + botR, y: h), control: CGPoint(x: ear, y: h))
+        p.addLine(to: CGPoint(x: w - ear - botR, y: h))
+        p.addQuadCurve(to: CGPoint(x: w - ear, y: h - botR), control: CGPoint(x: w - ear, y: h))
+        p.addLine(to: CGPoint(x: w - ear, y: ear))
+        p.addQuadCurve(to: CGPoint(x: w, y: 0), control: CGPoint(x: w - ear, y: 0))
+        p.closeSubpath()
+        return p
+    }
+
+    var body: some View {
+        let _ = stream.tick
+        ZStack {
+            Canvas { ctx, size in
+                let shape = islandPath(in: size)
+                ctx.fill(shape, with: .color(.black))
+                ctx.stroke(shape, with: .color(Color.white.opacity(0.11)), lineWidth: 0.7)
+
+                let earPad: CGFloat = hasHardwareNotch ? 10 : 6
+                let midY = size.height * 0.52
+                let muted = eng.isGlobalMuted
+                let clip = stream.isClipping
+
+                // LEFT WING: Mini Liquid Voice Orb + LUFS / Mute Status
+                let orbX = earPad + 13
+                let orbR: CGFloat = muted ? 5.5 : (5.5 + CGFloat(stream.voiceClarity) * 2.5)
+                let orbCol: Color = muted ? .red : (clip ? .orange : (eng.isGateOpen ? Color(red: 0.24, green: 0.94, blue: 0.85) : Color.white.opacity(0.30)))
+                ctx.fill(Path(ellipseIn: CGRect(x: orbX - orbR * 1.6, y: midY - orbR * 1.6, width: orbR * 3.2, height: orbR * 3.2)), with: .color(orbCol.opacity(0.24)))
+                ctx.fill(Path(ellipseIn: CGRect(x: orbX - orbR, y: midY - orbR, width: orbR * 2, height: orbR * 2)), with: .color(orbCol))
+
+                let statusStr: String
+                let statusCol: Color
+                if muted {
+                    statusStr = "MUTE"
+                    statusCol = .red
+                } else if clip {
+                    statusStr = "CLIP"
+                    statusCol = .orange
+                } else if eng.isGateOpen && stream.shortTermLufs > -48 {
+                    statusStr = String(format: "%.0fdB", stream.shortTermLufs)
+                    statusCol = abs(stream.shortTermLufs - eng.loudnessTarget.lufs) <= 3.5 ? Color(red: 0.35, green: 0.96, blue: 0.65) : .white.opacity(0.88)
+                } else {
+                    statusStr = "RØDE"
+                    statusCol = .white.opacity(0.45)
+                }
+                ctx.draw(
+                    Text(statusStr).font(.system(size: 9.5, weight: .heavy, design: .monospaced)).foregroundColor(statusCol),
+                    at: CGPoint(x: earPad + 47, y: midY)
+                )
+
+                // RIGHT WING: 8 Silky Symmetric Vocal Frequency Bars
+                let rightStart = hasHardwareNotch ? (earPad + leftWingWidth + notchGapWidth + 8) : (size.width * 0.50)
+                let barsAvailW = (size.width - earPad - 8) - rightStart
+                let step = max(5.0, barsAvailW / 8.0)
+                let barW = max(2.6, step * 0.58)
+                let maxBarH = size.height * 0.64
+                for i in 0..<8 {
+                    let amp = muted ? CGFloat(0.08) : CGFloat(stream.notchBars[i])
+                    let bh = max(3.0, amp * maxBarH)
+                    let bx = rightStart + CGFloat(i) * step
+                    let rect = CGRect(x: bx, y: midY - bh * 0.5, width: barW, height: bh)
+                    let col = muted ? Color.red.opacity(0.55) : Self.barPalette[i]
+                    ctx.fill(Path(roundedRect: rect, cornerRadius: barW * 0.5), with: .color(col))
+                }
+            }
+
+            // Invisible Left/Right Click Targets (Left = Mute ⌘⇧M, Right = Toggle Studio Window!)
+            HStack(spacing: 0) {
+                Color.white.opacity(0.001)
+                    .frame(width: (hasHardwareNotch ? 10 : 6) + leftWingWidth)
+                    .onTapGesture { eng.toggleGlobalMute() }
+                    .help(eng.tr("Клик: Вкл/Выкл микрофон (⌘⇧M)", "Click: Mute/Unmute Mic (⌘⇧M)"))
+                if hasHardwareNotch {
+                    Spacer().frame(width: notchGapWidth)
+                }
+                Color.white.opacity(0.001)
+                    .frame(maxWidth: .infinity)
+                    .onTapGesture { onToggleWindow() }
+                    .help(eng.tr("Клик: Показать / скрыть окно Mr. Audio Meters", "Click: Show / Hide Mr. Audio Meters"))
+            }
+        }
     }
 }
 
@@ -4141,9 +4876,11 @@ struct YouleanLoudnessCell: View {
 // MARK: - AppDelegate (Standard Titled macOS Window + Full-Screen Overlay + Menu Bar + Global Mute Status)
 final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     var window: FloatingMetersPanel!
+    var notchPanel: NotchVoiceIslandPanel?
     var statusItem: NSStatusItem!
     let eng = AudioAnalyzerEngine()
     private var isTerminating = false
+    private var hiddenToNotchOnly = false
 
     private func setupMainMenu() {
         let mainMenu = NSMenu()
@@ -4171,32 +4908,34 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func idealSize(for mode: MeterLayoutMode, drawer: Bool) -> NSSize {
-        let baseH: CGFloat = mode == .quad ? 405 : 215
+        let baseH: CGFloat = mode == .bar ? 215 : 412
         let extra: CGFloat = drawer ? 178 : 0
-        let w: CGFloat = mode == .quad ? 1050 : 1120
+        let w: CGFloat = 1140
         return NSSize(width: w, height: baseH + extra)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
         setupMainMenu()
-        let isShotBar  = CommandLine.arguments.contains("--screenshot")
-        let isShotQuad = CommandLine.arguments.contains("--screenshot-quad")
+        let isShotBar   = CommandLine.arguments.contains("--screenshot")
+        let isShotQuad  = CommandLine.arguments.contains("--screenshot-quad")
+        let isShotVoice = CommandLine.arguments.contains("--screenshot-voice")
 
         let defaultFrame: NSRect
         if isShotBar {
-            defaultFrame = NSRect(x: 100, y: 100, width: 1120, height: 225)
-        } else if isShotQuad {
-            defaultFrame = NSRect(x: 100, y: 100, width: 1050, height: 590)
+            defaultFrame = NSRect(x: 100, y: 100, width: 1140, height: 225)
+        } else if isShotQuad || isShotVoice {
+            defaultFrame = NSRect(x: 100, y: 100, width: 1140, height: 595)
         } else if let saved = eng.savedWindowFrame,
                   NSScreen.screens.contains(where: { $0.visibleFrame.intersects(saved) }) {
-            defaultFrame = saved
+            let minW = max(1130, saved.width)
+            defaultFrame = NSRect(x: saved.origin.x, y: saved.origin.y, width: minW, height: saved.height)
         } else if let scr = NSScreen.main?.visibleFrame {
             let sz = idealSize(for: eng.layoutMode, drawer: eng.showRodeDrawer)
             let w = min(sz.width, scr.width - 36); let h = min(sz.height, scr.height - 60)
             defaultFrame = NSRect(x: scr.midX - w / 2, y: scr.midY - h / 2, width: w, height: h)
         } else {
-            defaultFrame = NSRect(x: 100, y: 100, width: 1050, height: 590)
+            defaultFrame = NSRect(x: 100, y: 100, width: 1060, height: 590)
         }
 
         window = FloatingMetersPanel(contentRect: defaultFrame, styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
@@ -4221,9 +4960,12 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         eng.onOpacityChanged = { [weak self] val in self?.window?.alphaValue = CGFloat(val) }
         eng.onLayoutChanged = { [weak self] mode, drawer in self?.animateResize(mode: mode, drawer: drawer) }
         eng.onMuteStateChanged = { [weak self] muted in self?.updateMenuBarMuteIcon(muted) }
+        eng.onNotchHudChanged = { [weak self] enabled in self?.applyNotchHud(enabled) }
+        eng.onHideMainWindowToNotch = { [weak self] in self?.collapseMainWindowToNotch() }
+        eng.onMenuBarMeterTick = { [weak self] in self?.refreshLiveMenuBarGraphic() }
         applyAlwaysOnTop(eng.alwaysOnTop)
 
-        if isShotBar || isShotQuad {
+        if isShotBar || isShotQuad || isShotVoice {
             window.makeKeyAndOrderFront(nil)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 guard let win = self?.window, let content = win.contentView else { NSApp.terminate(nil); return }
@@ -4232,7 +4974,7 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 if let rep = targetView.bitmapImageRepForCachingDisplay(in: targetView.bounds) {
                     targetView.cacheDisplay(in: targetView.bounds, to: rep)
                     if let png = rep.representation(using: .png, properties: [:]) {
-                        let fname = isShotQuad ? "audio_meters_quad.png" : "audio_meters_bar.png"
+                        let fname = isShotVoice ? "audio_meters_voice.png" : (isShotQuad ? "audio_meters_quad.png" : "audio_meters_bar.png")
                         try? png.write(to: URL(fileURLWithPath: "\(NSHomeDirectory())/Desktop/PixelProCam/assets/screenshots/\(fname)"))
                     }
                 }
@@ -4244,8 +4986,96 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         setupMenuBar()
+        applyNotchHud(eng.notchHudEnabled)
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self = self, self.eng.notchHudEnabled else { return }
+            self.applyNotchHud(true)
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
             self?.eng.startAfterWindowReady()
+        }
+    }
+
+    func applyNotchHud(_ enabled: Bool) {
+        if !enabled {
+            notchPanel?.orderOut(nil)
+            notchPanel = nil
+            if hiddenToNotchOnly { showWin() }
+            return
+        }
+        let targetScreen = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? NSScreen.main ?? NSScreen.screens.first
+        guard let scr = targetScreen else { return }
+        let safeTop = scr.safeAreaInsets.top
+        let hasNotch = safeTop > 0
+        let leftWing: CGFloat = 78
+        let rightWing: CGFloat = 86
+        let notchGap: CGFloat
+        let panelW: CGFloat
+        let panelH: CGFloat
+        let originX: CGFloat
+        let originY: CGFloat
+
+        if hasNotch {
+            let nLeft  = scr.auxiliaryTopLeftArea?.maxX ?? (scr.frame.midX - 92.5)
+            let nRight = scr.auxiliaryTopRightArea?.minX ?? (scr.frame.midX + 92.5)
+            notchGap = max(140, nRight - nLeft)
+            let ear: CGFloat = 10
+            panelW = ear + leftWing + notchGap + rightWing + ear
+            panelH = max(32, safeTop) + 2
+            let centerX = (nLeft + nRight) * 0.5
+            originX = centerX - panelW * 0.5
+            originY = scr.frame.maxY - panelH
+        } else {
+            notchGap = 0
+            panelW = 190
+            panelH = 28
+            originX = scr.frame.midX - panelW * 0.5
+            originY = scr.visibleFrame.maxY - panelH - 4
+        }
+
+        let rect = NSRect(x: originX, y: originY, width: panelW, height: panelH)
+        let panel: NotchVoiceIslandPanel
+        if let existing = notchPanel {
+            panel = existing
+            panel.setFrame(rect, display: true)
+        } else {
+            panel = NotchVoiceIslandPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            panel.isFloatingPanel = true
+            panel.hidesOnDeactivate = false
+            panel.backgroundColor = .clear
+            panel.isOpaque = false
+            panel.hasShadow = false
+            panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
+            panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+            panel.sharingType = .none // 100% invisible on Zoom / Google Meet screen shares!
+            notchPanel = panel
+        }
+
+        let root = NotchVoiceIslandView(
+            eng: eng,
+            stream: eng.stream,
+            hasHardwareNotch: hasNotch,
+            notchGapWidth: notchGap,
+            leftWingWidth: leftWing,
+            rightWingWidth: rightWing,
+            onToggleWindow: { [weak self] in self?.toggleMainWindowFromNotch() }
+        )
+        let hv = NSHostingView(rootView: root)
+        hv.sizingOptions = []
+        panel.contentView = hv
+        panel.orderFrontRegardless()
+    }
+
+    func collapseMainWindowToNotch() {
+        hiddenToNotchOnly = true
+        window.orderOut(nil)
+    }
+
+    func toggleMainWindowFromNotch() {
+        if window.isVisible && NSApp.isActive {
+            collapseMainWindowToNotch()
+        } else {
+            showWin()
         }
     }
 
@@ -4278,16 +5108,45 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     func updateMenuBarMuteIcon(_ muted: Bool) {
+        refreshLiveMenuBarGraphic()
+    }
+
+    func refreshLiveMenuBarGraphic() {
         guard let btn = statusItem?.button else { return }
-        if muted {
+        if eng.isGlobalMuted {
             btn.image = NSImage(systemSymbolName: "mic.slash.fill", accessibilityDescription: "MUTED")
             btn.imagePosition = .imageLeading
-            btn.attributedTitle = NSAttributedString(string: " MUTED", attributes: [.foregroundColor: NSColor.systemRed, .font: NSFont.boldSystemFont(ofSize: 12)])
-        } else {
-            btn.image = NSImage(systemSymbolName: "waveform.path.ecg.rectangle", accessibilityDescription: "Mr. Audio Meters")
-            btn.imagePosition = .imageLeading
-            btn.attributedTitle = NSAttributedString(string: " Meters", attributes: [.font: NSFont.systemFont(ofSize: 12)])
+            btn.attributedTitle = NSAttributedString(string: " MUTED", attributes: [.foregroundColor: NSColor.systemRed, .font: NSFont.boldSystemFont(ofSize: 11.5)])
+            return
         }
+        btn.attributedTitle = NSAttributedString(string: "")
+        btn.imagePosition = .imageOnly
+        let bars = eng.stream.notchBars
+        let gateOpen = eng.isGateOpen
+        let img = NSImage(size: NSSize(width: 30, height: 16), flipped: false) { _ in
+            let dotCol = gateOpen ? NSColor.systemGreen : NSColor.systemGray
+            dotCol.setFill()
+            NSBezierPath(ovalIn: NSRect(x: 1, y: 5.5, width: 5, height: 5)).fill()
+
+            let idxMap = [0, 2, 3, 5, 7]
+            let cols: [NSColor] = [
+                NSColor(calibratedRed: 1.00, green: 0.68, blue: 0.22, alpha: 1),
+                NSColor(calibratedRed: 0.32, green: 0.96, blue: 0.68, alpha: 1),
+                NSColor(calibratedRed: 0.25, green: 0.90, blue: 1.00, alpha: 1),
+                NSColor(calibratedRed: 0.45, green: 0.66, blue: 1.00, alpha: 1),
+                NSColor(calibratedRed: 0.82, green: 0.48, blue: 1.00, alpha: 1)
+            ]
+            for i in 0..<5 {
+                let amp = CGFloat(bars[idxMap[i]])
+                let bh = max(2.5, min(14.0, amp * 14.0))
+                let bx = 8.5 + CGFloat(i) * 4.2
+                cols[i].setFill()
+                NSBezierPath(roundedRect: NSRect(x: bx, y: 8.0 - bh * 0.5, width: 2.6, height: bh), xRadius: 1.3, yRadius: 1.3).fill()
+            }
+            return true
+        }
+        img.isTemplate = false
+        btn.image = img
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -4324,6 +5183,9 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
 
         menu.addItem(NSMenuItem.separator())
+        let notchItem = NSMenuItem(title: eng.tr("🏝 Волна голоса в чёлке MacBook (Dynamic Island)", "🏝 Notch Dynamic Island Voice Wave"), action: #selector(toggleNotch), keyEquivalent: "")
+        notchItem.target = self; notchItem.state = eng.notchHudEnabled ? .on : .off; menu.addItem(notchItem)
+
         let pinItem = NSMenuItem(title: eng.tr("📌 Поверх всех окон (Full-Screen)", "📌 Always on Top"), action: #selector(togglePin), keyEquivalent: "")
         pinItem.target = self; pinItem.state = eng.alwaysOnTop ? .on : .off; menu.addItem(pinItem)
 
@@ -4343,6 +5205,8 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         guard !isTerminating else { return }
         isTerminating = true
         if let win = window { eng.savedWindowFrame = win.frame }
+        notchPanel?.orderOut(nil)
+        notchPanel = nil
         if let si = statusItem {
             NSStatusBar.system.removeStatusItem(si)
             statusItem = nil
@@ -4362,10 +5226,11 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        return true
+        return !hiddenToNotchOnly
     }
 
-    @objc func showWin()       { window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
+    @objc func showWin()       { hiddenToNotchOnly = false; window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
+    @objc func toggleNotch()   { eng.toggleNotchHud() }
     @objc func doMute()        { eng.toggleGlobalMute() }
     @objc func doRnnoise()     { eng.toggleObsRnnoise() }
     @objc func runNoiseScan()  { showWin(); eng.startNoiseAutoScan(fullWithVoice: false) }
