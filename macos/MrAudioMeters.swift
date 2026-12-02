@@ -1386,6 +1386,7 @@ struct AudioMetersConfig: Codable {
     var showVocalZones: Bool
     var showRodeDrawer: Bool
     var notchHudEnabled: Bool?
+    var simplePreCallMode: Bool?
     var autoAdaptiveGuard: Bool
     var activeProfileId: String?
     var customProfiles: [RoomAudioProfile]
@@ -1558,8 +1559,12 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
     static let stereoPointsCount = 90
 
     // Acoustic Scan / Calibration / Clap RT60 Echo Test State
+    @Published var simplePreCallMode: Bool = true
+    @Published var preCallStep1Done: Bool = false
+    @Published var preCallStep2Done: Bool = false
+    @Published var preCallSummaryText: String = ""
     @Published var isScanning: Bool = false
-    @Published var scanMode: String = "" // "noise5s", "full10s", "clapEcho"
+    @Published var scanMode: String = "" // "preCall7s", "noise5s", "full10s", "clapEcho"
     @Published var scanCountdown: Int = 0
     @Published var scanPhase: String = "" // "quiet", "speak", "waitClap", "captureTail"
     @Published var scanReport: AcousticScanReport? = nil
@@ -1569,6 +1574,7 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
     var onAlwaysOnTopChanged: ((Bool) -> Void)?
     var onOpacityChanged: ((Double) -> Void)?
     var onLayoutChanged: ((MeterLayoutMode, Bool) -> Void)?
+    var onSimpleModeChanged: ((Bool) -> Void)?
     var onMuteStateChanged: ((Bool) -> Void)?
     var onNotchHudChanged: ((Bool) -> Void)?
     var onHideMainWindowToNotch: (() -> Void)?
@@ -1651,11 +1657,15 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
     private var scanQuietRumble: [Float] = []
     private var scanQuietMid: [Float] = []
     private var scanQuietHigh: [Float] = []
+    private var scanSpeechRms: [Float] = []
     private var scanSpeechLufs: [Float] = []
     private var scanSpeechPeakMax: Float = -60.0
     private var scanMud: [Float] = []
     private var scanPres: [Float] = []
     private var scanSib: [Float] = []
+    private var preScanRodeDsp: RodeDSPSettings? = nil
+    private var preScanBaselineGainDb: Double = 42.0
+    private var safeSoftVoiceGateCeilingDb: Double = -35.0
 
     // Log Frequency Tables
     private var specBinRanges: [(Int, Int)] = []
@@ -1705,14 +1715,18 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
             }
         }
 
-        let isShot = CommandLine.arguments.contains("--screenshot") || CommandLine.arguments.contains("--screenshot-quad") || CommandLine.arguments.contains("--screenshot-voice")
+        let isShot = CommandLine.arguments.contains("--screenshot") || CommandLine.arguments.contains("--screenshot-quad") || CommandLine.arguments.contains("--screenshot-voice") || CommandLine.arguments.contains("--screenshot-simple")
         if isShot {
-            if CommandLine.arguments.contains("--screenshot") {
-                layoutMode = .bar; showRodeDrawer = false
+            if CommandLine.arguments.contains("--screenshot-simple") {
+                simplePreCallMode = true
+                preCallStep1Done = true
+                preCallSummaryText = "Улица отсечена (HPF 150Hz) • Тихий голос усилен (+45dB)"
+            } else if CommandLine.arguments.contains("--screenshot") {
+                simplePreCallMode = false; layoutMode = .bar; showRodeDrawer = false
             } else if CommandLine.arguments.contains("--screenshot-voice") {
-                layoutMode = .voice; showRodeDrawer = true
+                simplePreCallMode = false; layoutMode = .voice; showRodeDrawer = true
             } else {
-                layoutMode = .quad; showRodeDrawer = true
+                simplePreCallMode = false; layoutMode = .quad; showRodeDrawer = true
             }
             populateDemoVisualization()
         }
@@ -1818,6 +1832,7 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
             notchHudEnabled = true
             layoutMode = .voice
         }
+        simplePreCallMode = c.simplePreCallMode ?? true
         autoAdaptiveGuard = c.autoAdaptiveGuard
         activeProfileId = c.activeProfileId ?? ""
         customProfiles = c.customProfiles
@@ -1833,7 +1848,7 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
     }
 
     func scheduleSaveConfig() {
-        guard !CommandLine.arguments.contains("--screenshot") && !CommandLine.arguments.contains("--screenshot-quad") && !CommandLine.arguments.contains("--screenshot-voice") else { return }
+        guard !CommandLine.arguments.contains("--screenshot") && !CommandLine.arguments.contains("--screenshot-quad") && !CommandLine.arguments.contains("--screenshot-voice") && !CommandLine.arguments.contains("--screenshot-simple") else { return }
         saveWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in self?.saveConfigNow() }
         saveWorkItem = item
@@ -1841,7 +1856,7 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
     }
 
     func saveConfigNow() {
-        guard !CommandLine.arguments.contains("--screenshot") && !CommandLine.arguments.contains("--screenshot-quad") && !CommandLine.arguments.contains("--screenshot-voice") else { return }
+        guard !CommandLine.arguments.contains("--screenshot") && !CommandLine.arguments.contains("--screenshot-quad") && !CommandLine.arguments.contains("--screenshot-voice") && !CommandLine.arguments.contains("--screenshot-simple") else { return }
         let c = AudioMetersConfig(
             selectedDeviceUID: selectedDeviceUID, preferRode: preferRodeWhenAvailable,
             theme: theme.rawValue, layoutMode: layoutMode.rawValue,
@@ -1849,7 +1864,7 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
             showWaveform: showWaveform, showOscilloscope: showOscilloscope, showSpectrum: showSpectrum,
             showSpectrogram: showSpectrogram, showLoudness: showLoudness, showStereo: showStereo,
             showTargetCurve: showTargetCurve, showVocalZones: showVocalZones, showRodeDrawer: showRodeDrawer,
-            notchHudEnabled: notchHudEnabled, autoAdaptiveGuard: autoAdaptiveGuard,
+            notchHudEnabled: notchHudEnabled, simplePreCallMode: simplePreCallMode, autoAdaptiveGuard: autoAdaptiveGuard,
             activeProfileId: activeProfileId, customProfiles: customProfiles,
             activeMicPresetId: activeMicPresetId, customMicPresets: customMicPresets,
             slotADsp: slotADsp, slotBDsp: slotBDsp, windowOpacity: windowOpacity, lang: lang,
@@ -2093,23 +2108,25 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
         scheduleSaveConfig()
     }
 
-    // MARK: - Instant 5s Voice Check (Record 5s -> Immediate Playback into Headphones!)
-    func toggleVoiceCheck() {
+    // MARK: - Instant Voice Check (Record 4-5s -> Immediate Playback into Headphones!)
+    func toggleVoiceCheck(durationSeconds: Int = 5) {
         if !voiceCheckPhase.isEmpty {
             stopVoiceCheck()
             return
         }
+        if isGlobalMuted { toggleGlobalMute() }
         if sourceMode != .microphone { setSourceMode(.microphone) }
+        let dur = max(3, min(8, durationSeconds))
         os_unfair_lock_lock(&ringLock)
         voiceCheckSamples.removeAll(keepingCapacity: true)
-        voiceCheckSamples.reserveCapacity(Int(activeSampleRate * 5.2))
+        voiceCheckSamples.reserveCapacity(Int(activeSampleRate * Double(dur) + 8000))
         isRecordingVoiceCheck = true
         os_unfair_lock_unlock(&ringLock)
 
         voiceCheckPhase = "recording"
-        voiceCheckCountdown = 5
+        voiceCheckCountdown = dur
         voiceCheckTimer?.invalidate()
-        var secsLeft = 5
+        var secsLeft = dur
         voiceCheckTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] t in
             guard let self = self else { t.invalidate(); return }
             secsLeft -= 1
@@ -2179,7 +2196,11 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
     }
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        DispatchQueue.main.async { self.stopVoiceCheck() }
+        DispatchQueue.main.async {
+            self.stopVoiceCheck()
+            self.preCallStep2Done = true
+            self.showToast(self.tr("✓ Проверено — звук готов к звонку!", "✓ Checked — ready for your call!"))
+        }
     }
 
     // MARK: - Source Switching (Microphone vs macOS System Audio via ScreenCaptureKit)
@@ -2240,6 +2261,11 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
 
     func setLayoutMode(_ mode: MeterLayoutMode) { layoutMode = mode; onLayoutChanged?(mode, showRodeDrawer); scheduleSaveConfig() }
     func toggleRodeDrawer() { showRodeDrawer.toggle(); onLayoutChanged?(layoutMode, showRodeDrawer); scheduleSaveConfig() }
+    func toggleSimplePreCallMode() {
+        simplePreCallMode.toggle()
+        onSimpleModeChanged?(simplePreCallMode)
+        scheduleSaveConfig()
+    }
     func toggleNotchHud() { notchHudEnabled.toggle(); onNotchHudChanged?(notchHudEnabled); scheduleSaveConfig() }
     func hideMainWindowToNotch() {
         if !notchHudEnabled { notchHudEnabled = true; onNotchHudChanged?(true); scheduleSaveConfig() }
@@ -2702,15 +2728,21 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
             if scanPhase == "quiet" {
                 scanQuietRms.append(curRmsDb); scanQuietPeaks.append(curPeakDb)
                 scanQuietRumble.append(curRumbleDb); scanQuietMid.append(bandRawDb(150, 1000)); scanQuietHigh.append(bandRawDb(1000, 8000))
-            } else if scanPhase == "speak" && curRmsDb > -46.0 {
-                scanSpeechLufs.append(momLufs)
-                if curPeakDb > scanSpeechPeakMax { scanSpeechPeakMax = curPeakDb }
-                scanMud.append(bandRawDb(120, 320)); scanPres.append(bandRawDb(2000, 5000)); scanSib.append(bandRawDb(5500, 9000))
+            } else if scanPhase == "speak" {
+                let quietRef: Float = scanQuietRms.isEmpty ? -52.0 : scanQuietRms.sorted()[scanQuietRms.count / 2]
+                let speechGateFloor = max(-52.0, quietRef + 3.2)
+                if curRmsDb > speechGateFloor {
+                    scanSpeechRms.append(curRmsDb)
+                    scanSpeechLufs.append(momLufs)
+                    if curPeakDb > scanSpeechPeakMax { scanSpeechPeakMax = curPeakDb }
+                    scanMud.append(bandRawDb(120, 320)); scanPres.append(bandRawDb(2000, 5000)); scanSib.append(bandRawDb(5500, 9000))
+                }
             }
         }
 
         guardTick += 1
-        if curRmsDb < -26.0 && !isScanning && sourceMode == .microphone && !isGlobalMuted {
+        // Only collect background room noise during true unvoiced pauses (never mistake soft speech for room noise!)
+        if !nextGateOpen && curRmsDb < -35.0 && !isScanning && sourceMode == .microphone && !isGlobalMuted {
             guardQuietSamples.append(curRmsDb); guardRumbleSamples.append(curRumbleDb)
             if guardQuietSamples.count > 90 { guardQuietSamples.removeFirst() }
             if guardRumbleSamples.count > 90 { guardRumbleSamples.removeFirst() }
@@ -2732,15 +2764,15 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
                     let p40Floor = Double(sortedRms[Int(Double(sortedRms.count) * 0.40)])
                     let p90Noise = Double(sortedRms[Int(Double(sortedRms.count) * 0.90)])
                     let meanRumble = Double(guardRumbleSamples.reduce(0, +)) / Double(guardRumbleSamples.count)
-                    let targetGate = max(-48.0, min(-28.0, max(p40Floor + 8.0, p90Noise + 3.0).rounded()))
-                    let wantHpf150 = (meanRumble > -52.0 || p40Floor > -43.0)
+                    // Never push Gate above safeSoftVoiceGateCeilingDb so soft/quiet speech is never chopped!
+                    let targetGate = max(-50.0, min(safeSoftVoiceGateCeilingDb, max(p40Floor + 6.0, p90Noise + 1.5).rounded()))
+                    let wantHpf150 = (meanRumble > -52.0 || p40Floor > -44.0)
                     let targetHpf = wantHpf150 ? 2 : 1
                     if abs(targetGate - rodeDsp.gateThresholdDb) >= 3.0 || targetHpf != rodeDsp.hpfMode {
                         lastAutoGuardApplyTime = now
                         var next = rodeDsp; next.gateEnabled = true; next.gateThresholdDb = targetGate; next.hpfMode = targetHpf
-                        if wantHpf150 && p40Floor > -41.0 { next.bigBottomEnabled = false }
-                        if obsConnected { obsBridge.setRnnoiseEnabled(wantHpf150 && p40Floor > -42.0) }
-                        applyRodeSettingsNow(next, label: tr("Авто-адаптация: HPF \(next.hpfLabel), Gate \(Int(targetGate)) dB", "Auto-adapted"))
+                        if obsConnected { obsBridge.setRnnoiseEnabled(wantHpf150 && p40Floor > -43.0) }
+                        applyRodeSettingsNow(next, label: tr("Авто-защита: HPF \(next.hpfLabel), Gate \(Int(targetGate)) dB", "Auto-adapted"))
                     }
                 }
             }
@@ -3020,16 +3052,172 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
         showScanPopover = true
     }
 
+    // MARK: - 1-Button Idiot-Proof Pre-Call Auto-Setup (3s Street Noise + 4s Quiet Voice -> Hardware RØDE DSP!)
+    func startSmartPreCallSetup() {
+        if isScanning { cancelScan(); return }
+        if !voiceCheckPhase.isEmpty { stopVoiceCheck() }
+        if isGlobalMuted { toggleGlobalMute() }
+        if sourceMode != .microphone { setSourceMode(.microphone) }
+
+        preScanRodeDsp = rodeDsp
+        let baseGain: Double = 42.0
+        preScanBaselineGainDb = rodeConnected ? baseGain : rodeDsp.inputGainDb
+        if rodeConnected {
+            // Temporarily open Gate & bypass Compressor during the 7s probe so we measure TRUE street floor & TRUE soft speech!
+            var probe = rodeDsp
+            probe.inputGainDb = baseGain
+            probe.hpfMode = 1
+            probe.gateEnabled = false
+            probe.compEnabled = false
+            probe.bigBottomEnabled = false
+            probe.exciterEnabled = false
+            rodeBridge.applyHardwareSettings(probe, previous: lastWrittenRodeDsp) { [weak self] ok in
+                if ok { self?.lastWrittenRodeDsp = probe }
+            }
+        }
+
+        isScanning = true
+        scanMode = "preCall7s"
+        scanReport = nil
+        showScanPopover = false
+        scanQuietRms.removeAll(); scanQuietPeaks.removeAll(); scanQuietRumble.removeAll()
+        scanQuietMid.removeAll(); scanQuietHigh.removeAll()
+        scanSpeechRms.removeAll(); scanSpeechLufs.removeAll()
+        scanMud.removeAll(); scanPres.removeAll(); scanSib.removeAll()
+        scanSpeechPeakMax = -60.0
+        scanStep = 0
+        scanPhase = "quiet"
+        scanCountdown = 3
+
+        scanTimer?.invalidate()
+        scanTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] t in
+            guard let self = self else { t.invalidate(); return }
+            self.scanStep += 1
+            if self.scanStep < 3 {
+                self.scanPhase = "quiet"
+                self.scanCountdown = 3 - self.scanStep
+            } else if self.scanStep < 7 {
+                self.scanPhase = "speak"
+                self.scanCountdown = 7 - self.scanStep
+            } else {
+                t.invalidate()
+                self.finishSmartPreCallSetup()
+            }
+        }
+    }
+
+    private func finishSmartPreCallSetup() {
+        isScanning = false; scanPhase = ""; scanMode = ""
+        func mean(_ a: [Float], _ fb: Double) -> Double { a.isEmpty ? fb : Double(a.reduce(0, +)) / Double(a.count) }
+        func pct(_ a: [Float], _ p: Double, _ fb: Double) -> Double {
+            guard !a.isEmpty else { return fb }
+            let s = a.sorted(); return Double(s[min(s.count - 1, max(0, Int(Double(s.count) * p)))])
+        }
+
+        let baseGain = preScanBaselineGainDb
+        let rawFloorDb   = pct(scanQuietRms, 0.50, -49.0)
+        let rawNoise90Db = pct(scanQuietPeaks, 0.88, rawFloorDb + 6.5)
+        let rawRumbleDb  = mean(scanQuietRumble, -58.0)
+
+        let spokeEnough = scanSpeechRms.count >= 6
+        let rawSpeechMedRms  = spokeEnough ? pct(scanSpeechRms, 0.50, -25.0) : -25.5
+        let rawSpeechSoftRms = spokeEnough ? pct(scanSpeechRms, 0.20, rawSpeechMedRms - 5.0) : -30.5
+        let rawSpeechLufs    = spokeEnough ? mean(scanSpeechLufs, rawSpeechMedRms) : -24.5
+        let rawSpeechPeak    = spokeEnough ? Double(scanSpeechPeakMax) : -12.0
+
+        // 1. Preamp Gain: lift soft/quiet voice cleanly to ~ -19.0 LUFS pre-compressor while protecting peak headroom (<= -5 dBFS)
+        let desiredPreCompLufs = -19.0
+        let rawGainStep = (desiredPreCompLufs - rawSpeechLufs) * 0.80
+        let maxSafeGainStep = -5.0 - rawSpeechPeak
+        let clampedStep = max(-5.0, min(8.0, min(rawGainStep, maxSafeGainStep)))
+        let newGain = max(37.0, min(50.0, (baseGain + clampedStep).rounded()))
+        let deltaGain = newGain - baseGain
+
+        // 2. Project exact post-preamp levels inside RØDE APHEX DSP
+        let postFloorDb      = rawFloorDb + deltaGain
+        let postNoise90Db    = rawNoise90Db + deltaGain
+        let postSoftSpeechDb = rawSpeechSoftRms + deltaGain
+        let postSpeechMedDb  = rawSpeechMedRms + deltaGain
+        let postSpeechLufs   = rawSpeechLufs + deltaGain
+
+        // 3. Street Rumble Filter: 150 Hz HPF cuts traffic/wind/construction boom before Gate & Voice
+        let isNoisyStreet = (rawRumbleDb > -53.0) || (rawFloorDb > -46.0) || (rawNoise90Db > -40.0)
+        let hpfAfterReduction = isNoisyStreet ? 2.0 : 0.0
+
+        // 4. Whisper-Safe Noise Gate: closes cleanly on street noise, NEVER chops quiet voice syllables!
+        let streetGateTarget = max(postFloorDb + 5.0, postNoise90Db + 1.0) - hpfAfterReduction
+        let softVoiceCeiling = max(postFloorDb + 3.0, postSoftSpeechDb - 3.2)
+        let finalGateThresh  = max(-52.0, min(-33.0, min(streetGateTarget, softVoiceCeiling).rounded()))
+        safeSoftVoiceGateCeilingDb = max(-45.0, min(-33.0, softVoiceCeiling.rounded()))
+
+        // 5. Intimate Soft-Voice Leveling Compressor + Make-Up Gain (brings calm speech up to rich -16.5 LUFS!)
+        let compThresh = max(-31.0, min(-20.0, (postSpeechMedDb - 4.5).rounded()))
+        let neededMakeUp = max(2.0, min(5.5, ((-16.2 - postSpeechLufs) * 0.78 * 2.0).rounded() / 2.0))
+
+        // 6. Velvet Chest Body (Big Bottom AFTER HPF & Gate) + Crisp Low-Volume Diction (Aural Exciter)
+        let voiceTooBoomy = spokeEnough && (mean(scanMud, -44.0) > mean(scanPres, -46.0) + 11.0)
+        let voiceTooSharp = spokeEnough && (mean(scanSib, -55.0) > mean(scanPres, -46.0) - 3.0)
+
+        var dsp = preScanRodeDsp ?? rodeDsp
+        dsp.inputGainDb      = newGain
+        dsp.hpfMode          = isNoisyStreet ? 2 : 1
+        dsp.gateEnabled      = true
+        dsp.gateThresholdDb  = finalGateThresh
+        dsp.gateAttackMs     = 8.0
+        dsp.gateHoldMs       = 95.0
+        dsp.gateReleaseMs    = isNoisyStreet ? 185.0 : 230.0
+        dsp.gateHysteresisDb = -8.0
+
+        dsp.compEnabled      = true
+        dsp.compThresholdDb  = compThresh
+        dsp.compRatio        = 2.4
+        dsp.compAttackMs     = 2.5
+        dsp.compReleaseMs    = 85.0
+        dsp.compGainDb       = neededMakeUp
+
+        dsp.bigBottomEnabled  = true
+        dsp.bigBottomTuneHz   = isNoisyStreet ? 115.0 : 95.0
+        dsp.bigBottomDrivePct = voiceTooBoomy ? 22.0 : (isNoisyStreet ? 36.0 : 48.0)
+
+        dsp.exciterEnabled    = true
+        dsp.exciterTuneHz     = 3400.0
+        dsp.exciterMixPct     = voiceTooSharp ? 34.0 : 54.0
+
+        previousRodeDsp = preScanRodeDsp
+        preScanRodeDsp = nil
+        autoAdaptiveGuard = true
+        guardQuietSamples.removeAll(); guardRumbleSamples.removeAll()
+
+        let wantRnnoise = isNoisyStreet && rawFloorDb > -44.5
+        if obsConnected { obsBridge.setRnnoiseEnabled(wantRnnoise) }
+
+        let streetBadge = isNoisyStreet
+            ? tr("Шум улицы отсечён (HPF 150Hz • Gate \(Int(finalGateThresh))dB)", "Street shield ON (HPF 150Hz • Gate \(Int(finalGateThresh))dB)")
+            : tr("Чистый фон (HPF 75Hz • Gate \(Int(finalGateThresh))dB)", "Clean room (HPF 75Hz • Gate \(Int(finalGateThresh))dB)")
+        let voiceBadge = tr("Тихий голос усилен (Gain \(Int(newGain))dB + Бархат)", "Soft voice boosted (Gain \(Int(newGain))dB + Velvet)")
+        preCallSummaryText = "\(streetBadge) • \(voiceBadge)"
+        preCallStep1Done = true
+
+        if rodeConnected {
+            applyRodeSettingsNow(dsp, label: tr("Готово к звонку", "Pre-Call Ready"))
+        } else {
+            rodeDsp = dsp
+            showToast(tr("✓ Настройки рассчитаны (подключите RØDE NT1 по USB)", "✓ Settings ready (connect RØDE NT1 USB)"))
+        }
+        scheduleSaveConfig()
+    }
+
     // MARK: - Smart Noise Auto-Scanner (5s Pure Room Noise OR 10s Room + Voice)
     func startNoiseAutoScan(fullWithVoice: Bool) {
         if isScanning { cancelScan(); return }
         if sourceMode != .microphone { setSourceMode(.microphone) }
+        preScanRodeDsp = nil
         isScanning = true
         scanMode = fullWithVoice ? "full10s" : "noise5s"
         scanReport = nil; showScanPopover = false
         scanQuietRms.removeAll(); scanQuietPeaks.removeAll(); scanQuietRumble.removeAll()
         scanQuietMid.removeAll(); scanQuietHigh.removeAll()
-        scanSpeechLufs.removeAll(); scanMud.removeAll(); scanPres.removeAll(); scanSib.removeAll()
+        scanSpeechRms.removeAll(); scanSpeechLufs.removeAll(); scanMud.removeAll(); scanPres.removeAll(); scanSib.removeAll()
         scanSpeechPeakMax = -60.0
         scanStep = 0; scanPhase = "quiet"; scanCountdown = fullWithVoice ? 4 : 5
 
@@ -3053,6 +3241,14 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
         os_unfair_lock_lock(&ringLock)
         isWaitingForClap = false; isCapturingClapTail = false; clapTailSamples.removeAll()
         os_unfair_lock_unlock(&ringLock)
+        if let restore = preScanRodeDsp {
+            preScanRodeDsp = nil
+            if rodeConnected {
+                rodeBridge.applyHardwareSettings(restore, previous: lastWrittenRodeDsp) { [weak self] ok in
+                    if ok { self?.lastWrittenRodeDsp = restore }
+                }
+            }
+        }
         isScanning = false; scanPhase = ""; scanMode = ""
     }
 
@@ -3207,13 +3403,42 @@ struct AudioMetersView: View {
     @ObservedObject var eng: AudioAnalyzerEngine
 
     var body: some View {
+        Group {
+            if eng.simplePreCallMode {
+                SimplePreCallView(eng: eng)
+            } else {
+                proStudioBody
+            }
+        }
+        .background(eng.theme.bgDark)
+        .preferredColorScheme(.dark)
+    }
+
+    private var proStudioBody: some View {
         VStack(spacing: 0) {
-            // ROW 1: Main Controls (Logo, Source Mic/System, Device, Bar/Quad/Voice, Voice Check, Scanners, Notch, Mute, RØDE DSP)
+            // ROW 1: Main Controls (Logo, Simple Toggle, Source Mic/System, Device, Bar/Quad/Voice, Voice Check, Scanners, Notch, Mute, RØDE DSP)
             HStack(spacing: 4.5) {
                 if let logoPath = Bundle.main.path(forResource: "mo_audio_logo", ofType: "png") ?? Bundle.main.path(forResource: "mo_logo", ofType: "png"),
                    let nsImg = NSImage(contentsOfFile: logoPath) {
-                    Image(nsImage: nsImg).resizable().aspectRatio(contentMode: .fit).frame(width: 24, height: 24)
+                    Image(nsImage: nsImg).resizable().aspectRatio(contentMode: .fit).frame(width: 22, height: 22)
                 }
+
+                // 1-Click Switch back to Simple 2-Button Pre-Call Mode!
+                Button(action: { eng.toggleSimplePreCallMode() }) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "wand.and.stars")
+                        Text(eng.tr("Простой", "Simple")).lineLimit(1)
+                    }
+                    .font(.system(size: 9.5, weight: .heavy))
+                    .padding(.horizontal, 7).padding(.vertical, 4)
+                    .background(Color.green.opacity(0.24))
+                    .foregroundColor(.green)
+                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.green.opacity(0.65), lineWidth: 0.9))
+                    .cornerRadius(5)
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .help(eng.tr("Вернуться в простой 2-кнопочный режим «Перед звонком»", "Switch to Simple 2-Button Pre-Call Mode"))
 
                 // Mic vs System Audio Switcher (MiniMeters!)
                 HStack(spacing: 1.5) {
@@ -3626,52 +3851,8 @@ struct AudioMetersView: View {
 
             hairlineH
 
-            // Permission Banners (Mic Prompt, Denied, Stale TCC Silent-Zero, or System Audio)
-            if eng.awaitingMicPrompt && eng.sourceMode == .microphone {
-                HStack(spacing: 8) {
-                    Image(systemName: "mic.badge.plus").foregroundColor(.cyan)
-                    Text(eng.tr("Нажмите «Разрешить» во всплывающем окне macOS, чтобы пустить звук с RØDE NT1 в анализатор", "Click 'Allow' in the macOS popup to let RØDE NT1 audio into the analyzer"))
-                        .font(.system(size: 10.5, weight: .semibold)).foregroundColor(.cyan)
-                    Spacer()
-                    Button(eng.tr("Показать запрос", "Prompt")) { eng.requestMicAndStart() }.buttonStyle(.borderedProminent).controlSize(.small)
-                    Button(eng.tr("Настройки", "Settings")) {
-                        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") { NSWorkspace.shared.open(u) }
-                    }.buttonStyle(.bordered).controlSize(.small)
-                }.padding(.horizontal, 12).padding(.vertical, 6).background(Color.cyan.opacity(0.14))
-            } else if eng.permissionDenied && eng.sourceMode == .microphone {
-                HStack(spacing: 8) {
-                    Image(systemName: "mic.slash.fill").foregroundColor(.orange)
-                    Text(eng.tr("Дайте доступ к Микрофону: Системные настройки → Конфиденциальность → Микрофон", "Grant Microphone access in System Settings → Privacy & Security → Microphone"))
-                        .font(.system(size: 10.5, weight: .semibold)).foregroundColor(.orange)
-                    Spacer()
-                    Button(eng.tr("🔓 Запросить заново", "🔓 Re-request")) { eng.resetMicrophoneTCCAndRelaunch() }.buttonStyle(.borderedProminent).controlSize(.small)
-                    Button(eng.tr("Настройки", "Settings")) {
-                        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") { NSWorkspace.shared.open(u) }
-                    }.buttonStyle(.bordered).controlSize(.small)
-                }.padding(.horizontal, 12).padding(.vertical, 6).background(Color.orange.opacity(0.14))
-            } else if eng.tccZeroSignalWarning && eng.sourceMode == .microphone {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
-                    Text(eng.tr("macOS глушит поток микрофона (0.0 dB) после обновления программы — обновите доступ в 1 клик:", "macOS is muting microphone audio after app update — refresh permission in 1 click:"))
-                        .font(.system(size: 10.5, weight: .semibold)).foregroundColor(.orange)
-                    Spacer()
-                    Button(eng.tr("🔓 Обновить доступ к Микрофону", "🔓 Refresh Mic Access")) {
-                        eng.resetMicrophoneTCCAndRelaunch()
-                    }.buttonStyle(.borderedProminent).controlSize(.small)
-                }.padding(.horizontal, 12).padding(.vertical, 6).background(Color.orange.opacity(0.16))
-            }
-            if !eng.systemAudioPermissionError.isEmpty && eng.sourceMode == .systemAudio {
-                HStack(spacing: 8) {
-                    Image(systemName: "speaker.slash.fill").foregroundColor(.orange)
-                    Text(eng.tr("Для захвата системного звука дайте доступ: Системные настройки → Запись экрана и системного аудио", "Grant Screen & System Audio Recording permission in System Settings"))
-                        .font(.system(size: 10.5, weight: .semibold)).foregroundColor(.orange)
-                    Spacer()
-                    Button(eng.tr("Настройки", "Settings")) {
-                        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") { NSWorkspace.shared.open(u) }
-                    }.buttonStyle(.borderedProminent).controlSize(.small)
-                    Button(eng.tr("Вернуть Мик", "Back to Mic")) { eng.setSourceMode(.microphone) }.buttonStyle(.bordered).controlSize(.small)
-                }.padding(.horizontal, 12).padding(.vertical, 6).background(Color.orange.opacity(0.14))
-            }
+            // Permission Banners
+            AudioPermissionBannersView(eng: eng)
 
             // METERS WORKSPACE (Dedicated Leaf NSHostingView: Zero Outer AppKit NSSlider Layout!)
             HostedMetersWorkspace(eng: eng, stream: eng.stream)
@@ -3683,8 +3864,6 @@ struct AudioMetersView: View {
                 RodeDSPDrawerView(eng: eng)
             }
         }
-        .background(eng.theme.bgDark)
-        .preferredColorScheme(.dark)
     }
 
     private var hairlineH: some View { Rectangle().fill(Color.white.opacity(0.09)).frame(height: 0.6) }
@@ -3859,6 +4038,410 @@ struct AudioMetersView: View {
             Text(k).font(.system(size: 10.5, weight: .bold)).foregroundColor(eng.theme.primary).frame(width: 96, alignment: .leading)
             Text(v).font(.system(size: 10.5)).foregroundColor(.primary)
             Spacer()
+        }
+    }
+}
+
+// MARK: - Shared Permission Banners
+struct AudioPermissionBannersView: View {
+    @ObservedObject var eng: AudioAnalyzerEngine
+
+    var body: some View {
+        if eng.awaitingMicPrompt && eng.sourceMode == .microphone {
+            HStack(spacing: 8) {
+                Image(systemName: "mic.badge.plus").foregroundColor(.cyan)
+                Text(eng.tr("Нажмите «Разрешить» во всплывающем окне macOS, чтобы пустить звук с RØDE NT1", "Click 'Allow' in the macOS popup to enable RØDE NT1"))
+                    .font(.system(size: 10.5, weight: .semibold)).foregroundColor(.cyan).lineLimit(1)
+                Spacer()
+                Button(eng.tr("Показать запрос", "Prompt")) { eng.requestMicAndStart() }.buttonStyle(.borderedProminent).controlSize(.small)
+                Button(eng.tr("Настройки", "Settings")) {
+                    if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") { NSWorkspace.shared.open(u) }
+                }.buttonStyle(.bordered).controlSize(.small)
+            }.padding(.horizontal, 12).padding(.vertical, 6).background(Color.cyan.opacity(0.14))
+        } else if eng.permissionDenied && eng.sourceMode == .microphone {
+            HStack(spacing: 8) {
+                Image(systemName: "mic.slash.fill").foregroundColor(.orange)
+                Text(eng.tr("Дайте доступ к Микрофону: Системные настройки → Конфиденциальность → Микрофон", "Grant Microphone access in System Settings"))
+                    .font(.system(size: 10.5, weight: .semibold)).foregroundColor(.orange).lineLimit(1)
+                Spacer()
+                Button(eng.tr("🔓 Запросить заново", "🔓 Re-request")) { eng.resetMicrophoneTCCAndRelaunch() }.buttonStyle(.borderedProminent).controlSize(.small)
+                Button(eng.tr("Настройки", "Settings")) {
+                    if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") { NSWorkspace.shared.open(u) }
+                }.buttonStyle(.bordered).controlSize(.small)
+            }.padding(.horizontal, 12).padding(.vertical, 6).background(Color.orange.opacity(0.14))
+        } else if eng.tccZeroSignalWarning && eng.sourceMode == .microphone {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
+                Text(eng.tr("macOS глушит микрофон после обновления — обновите доступ в 1 клик:", "macOS is muting microphone after update — refresh in 1 click:"))
+                    .font(.system(size: 10.5, weight: .semibold)).foregroundColor(.orange).lineLimit(1)
+                Spacer()
+                Button(eng.tr("🔓 Обновить доступ", "🔓 Refresh Mic")) {
+                    eng.resetMicrophoneTCCAndRelaunch()
+                }.buttonStyle(.borderedProminent).controlSize(.small)
+            }.padding(.horizontal, 12).padding(.vertical, 6).background(Color.orange.opacity(0.16))
+        } else if !eng.systemAudioPermissionError.isEmpty && eng.sourceMode == .systemAudio {
+            HStack(spacing: 8) {
+                Image(systemName: "speaker.slash.fill").foregroundColor(.orange)
+                Text(eng.tr("Для захвата системного звука дайте доступ к Записи экрана и системного аудио", "Grant Screen & System Audio Recording permission"))
+                    .font(.system(size: 10.5, weight: .semibold)).foregroundColor(.orange).lineLimit(1)
+                Spacer()
+                Button(eng.tr("Вернуть Мик", "Back to Mic")) { eng.setSourceMode(.microphone) }.buttonStyle(.borderedProminent).controlSize(.small)
+            }.padding(.horizontal, 12).padding(.vertical, 6).background(Color.orange.opacity(0.14))
+        }
+    }
+}
+
+// MARK: - 2-Button Idiot-Proof Pre-Call Studio View ("Сел -> Нажал ① -> Нажал ② -> Пошёл в звонок!")
+struct SimplePreCallView: View {
+    @ObservedObject var eng: AudioAnalyzerEngine
+
+    private var isStep1Running: Bool { eng.isScanning && eng.scanMode == "preCall7s" }
+    private var isStep2Running: Bool { !eng.voiceCheckPhase.isEmpty }
+
+    private var step1Title: String {
+        if isStep1Running {
+            return eng.scanPhase == "quiet"
+                ? eng.tr("🤫 Молчим (\(eng.scanCountdown)с) — слушаю улицу...", "🤫 Stay quiet (\(eng.scanCountdown)s) — measuring street...")
+                : eng.tr("🗣 Говорите негромко (\(eng.scanCountdown)с)...", "🗣 Speak calmly (\(eng.scanCountdown)s)...")
+        }
+        return eng.preCallStep1Done
+            ? eng.tr("✓ ① Голос и шумозащита настроены", "✓ ① Voice & Street Shield Ready")
+            : eng.tr("① Сделать красиво под шум улицы", "① Auto-Tune Voice & Street Shield")
+    }
+
+    private var step1Subtitle: String {
+        if isStep1Running {
+            return eng.scanPhase == "quiet"
+                ? eng.tr("Замеряю гул за окном, чтобы отсечь его в паузах", "Measuring outside rumble to block it in pauses")
+                : eng.tr("Скажите любую фразу своим обычным спокойным голосом", "Say any sentence in your normal calm/quiet voice")
+        }
+        return eng.preCallStep1Done && !eng.preCallSummaryText.isEmpty
+            ? eng.preCallSummaryText
+            : eng.tr("3 сек тишины + 4 сек обычной негромкой речи (всё само)", "3s silence + 4s calm speech — sets RØDE DSP automatically")
+    }
+
+    private var step2Title: String {
+        if eng.voiceCheckPhase == "recording" {
+            return eng.tr("🎙 Говорите (\(eng.voiceCheckCountdown)с) — идёт запись...", "🎙 Speak (\(eng.voiceCheckCountdown)s) — recording...")
+        } else if eng.voiceCheckPhase == "playing" {
+            return eng.tr("🎧 Слушаем в наушниках (\(eng.voiceCheckCountdown)с)...", "🎧 Playing back in headphones (\(eng.voiceCheckCountdown)s)...")
+        }
+        return eng.preCallStep2Done
+            ? eng.tr("✓ ② Проверено — идите в звонок!", "✓ ② Checked — Join Your Call!")
+            : eng.tr("② Проверить себя в наушниках", "② Hear Yourself in Headphones")
+    }
+
+    private var step2Subtitle: String {
+        if eng.voiceCheckPhase == "recording" {
+            return eng.tr("Скажите пару слов так, как будете говорить на звонке", "Speak calmly just like you will on the call")
+        } else if eng.voiceCheckPhase == "playing" {
+            return eng.tr("Вот так вас сейчас слышат собеседники (клик — стоп)", "This is exactly how callers hear you right now")
+        }
+        return eng.tr("4 сек записи → сразу проиграет вам в наушники", "Records 4s and plays right back into your headphones")
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Minimal Clean Top Header
+            HStack(spacing: 8) {
+                if let logoPath = Bundle.main.path(forResource: "mo_audio_logo", ofType: "png") ?? Bundle.main.path(forResource: "mo_logo", ofType: "png"),
+                   let nsImg = NSImage(contentsOfFile: logoPath) {
+                    Image(nsImage: nsImg).resizable().aspectRatio(contentMode: .fit).frame(width: 22, height: 22)
+                }
+
+                Menu {
+                    ForEach(eng.devices) { dev in
+                        Button((dev.uid == eng.selectedDeviceUID ? "✅ " : "") + dev.name) {
+                            eng.selectDevice(uid: dev.uid)
+                        }
+                    }
+                    Divider()
+                    Button(eng.tr("🔄 Обновить микрофон RØDE USB", "🔄 Refresh RØDE USB")) {
+                        eng.preferRodeWhenAvailable = true
+                        eng.refreshDevices(autoSwitchIfRodeAppears: true)
+                        eng.restartEngine()
+                        eng.syncFromRodeHardware(silent: false, retryCount: 2)
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(eng.isGlobalMuted ? Color.red : (eng.rodeConnected || eng.isRunning ? Color.green : Color.orange))
+                            .frame(width: 7, height: 7)
+                        Text(eng.activeDeviceName).font(.system(size: 11, weight: .bold)).lineLimit(1)
+                    }
+                }
+                .menuStyle(.borderedButton).controlSize(.small).frame(maxWidth: 185)
+
+                // Quiet / Noisy Window Badge
+                HStack(spacing: 4.5) {
+                    Circle()
+                        .fill(eng.uiNoiseFloorDb > -41 ? Color.orange : (eng.uiNoiseFloorDb > -48 ? Color.yellow : Color.green))
+                        .frame(width: 6, height: 6)
+                    Text(eng.uiNoiseFloorDb > -44
+                         ? eng.tr("За окном шумно (\(Int(eng.uiNoiseFloorDb)) dB)", "Noisy outside (\(Int(eng.uiNoiseFloorDb)) dB)")
+                         : eng.tr("Фон спокойный (\(Int(eng.uiNoiseFloorDb)) dB)", "Calm background (\(Int(eng.uiNoiseFloorDb)) dB)"))
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                .background(Color.white.opacity(0.05))
+                .cornerRadius(6)
+                .fixedSize(horizontal: true, vertical: false)
+
+                Spacer(minLength: 4)
+
+                // Hide to MacBook Notch Island
+                Button(action: { eng.hideMainWindowToNotch() }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "menubar.dock.rectangle")
+                        Text(eng.tr("В чёлку", "To Notch")).lineLimit(1)
+                    }
+                    .font(.system(size: 10, weight: .bold))
+                    .padding(.horizontal, 8).padding(.vertical, 4.5)
+                    .background(Color.cyan.opacity(0.16))
+                    .foregroundColor(.cyan)
+                    .cornerRadius(6)
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .help(eng.tr("Убрать окно и оставить только живую волну в чёлке MacBook на время звонка", "Hide window and keep only MacBook Notch wave during your call"))
+
+                // Hardware Mute (⌘⇧M)
+                Button(action: { eng.toggleGlobalMute() }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: eng.isGlobalMuted ? "mic.slash.fill" : "mic.fill")
+                        Text(eng.isGlobalMuted ? "MUTED" : "⌘⇧M").lineLimit(1)
+                    }
+                    .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                    .frame(minWidth: 56)
+                    .padding(.horizontal, 7).padding(.vertical, 4.5)
+                    .background(eng.isGlobalMuted ? Color.red : Color.white.opacity(0.08))
+                    .foregroundColor(eng.isGlobalMuted ? .white : .secondary)
+                    .cornerRadius(6)
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+
+                // Expand to Full PRO Studio Mode
+                Button(action: { eng.toggleSimplePreCallMode() }) {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "slider.horizontal.3")
+                        Text("PRO").lineLimit(1)
+                    }
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .padding(.horizontal, 8).padding(.vertical, 4.5)
+                    .background(Color.white.opacity(0.07))
+                    .foregroundColor(.secondary)
+                    .cornerRadius(6)
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .help(eng.tr("Открыть расширенный режим PRO Студия (графики спектра, эквалайзер и ручные ползунки RØDE)", "Open full PRO Studio mode"))
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 40)
+            .background(Color.black.opacity(0.36))
+
+            Rectangle().fill(Color.white.opacity(0.08)).frame(height: 0.6)
+
+            AudioPermissionBannersView(eng: eng)
+
+            // Center Visual Voice Orb (Isolated Leaf NSHostingView — 30 FPS with 0% AutoLayout!)
+            HostedSimpleOrbWorkspace(eng: eng, stream: eng.stream)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            Rectangle().fill(Color.white.opacity(0.08)).frame(height: 0.6)
+
+            // THE 2 BIG PRE-CALL BUTTONS (① Auto-Tune + ② Quick Headphone Check)
+            VStack(spacing: 8) {
+                HStack(spacing: 10) {
+                    step1CardButton
+                    step2CardButton
+                }
+
+                // Bottom 1-Line Pre-Call Ritual Hint
+                HStack(spacing: 6) {
+                    Image(systemName: eng.preCallStep1Done ? "checkmark.seal.fill" : "sparkles")
+                        .font(.system(size: 10))
+                        .foregroundColor(eng.preCallStep1Done ? .green : .cyan)
+                    Text(eng.preCallStep1Done
+                         ? eng.tr("Всё сохранено прямо в чип микрофона RØDE NT1 — можно сразу идти в звонок (Zoom / Meet / Telegram)!",
+                                  "Saved directly into RØDE NT1 onboard DSP — you can join Zoom / Meet / Telegram right away!")
+                         : eng.tr("Ритуал перед звонком: сядьте в 10–15 см от микрофона  →  нажмите ①  →  проверьте ②  →  открывайте звонок.",
+                                  "Pre-call ritual: sit 10–15 cm from mic → click ① → check ② → start your call."))
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(eng.preCallStep1Done ? .green.opacity(0.92) : .secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
+
+                    Spacer(minLength: 4)
+
+                    if eng.previousRodeDsp != nil {
+                        Button(action: { eng.undoLastRodeChange() }) {
+                            HStack(spacing: 3) {
+                                Image(systemName: "arrow.uturn.backward")
+                                Text(eng.tr("Откат", "Undo")).lineLimit(1)
+                            }
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(.orange)
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                    }
+                }
+                .frame(height: 16)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(Color.black.opacity(0.30))
+        }
+    }
+
+    private var step1CardButton: some View {
+        let circleCol: Color = isStep1Running ? (eng.scanPhase == "quiet" ? .orange : .cyan) : (eng.preCallStep1Done ? .green : eng.theme.primary)
+        let iconName: String = isStep1Running ? (eng.scanPhase == "quiet" ? "ear.and.waveform" : "waveform.and.mic") : (eng.preCallStep1Done ? "checkmark" : "wand.and.stars")
+        let bgCol: Color = isStep1Running ? (eng.scanPhase == "quiet" ? Color.orange.opacity(0.25) : Color.cyan.opacity(0.24)) : (eng.preCallStep1Done ? Color.green.opacity(0.18) : eng.theme.primary.opacity(0.20))
+        let strokeCol: Color = isStep1Running ? (eng.scanPhase == "quiet" ? .orange : .cyan) : (eng.preCallStep1Done ? Color.green.opacity(0.75) : eng.theme.primary.opacity(0.70))
+        return preCallActionCard(
+            circleCol: circleCol,
+            iconName: iconName,
+            iconFg: .black,
+            title: step1Title,
+            subtitle: step1Subtitle,
+            bgCol: bgCol,
+            strokeCol: strokeCol,
+            action: { eng.startSmartPreCallSetup() }
+        )
+    }
+
+    private var step2CardButton: some View {
+        let circleCol: Color
+        let iconName: String
+        let bgCol: Color
+        let strokeCol: Color
+        let iconFg: Color = (isStep2Running || eng.preCallStep2Done) ? .white : .primary
+        if eng.voiceCheckPhase == "recording" {
+            circleCol = .red; iconName = "record.circle"; bgCol = Color.red.opacity(0.24); strokeCol = Color.white.opacity(0.65)
+        } else if eng.voiceCheckPhase == "playing" {
+            circleCol = .green; iconName = "speaker.wave.2.fill"; bgCol = Color.green.opacity(0.24); strokeCol = Color.white.opacity(0.65)
+        } else if eng.preCallStep2Done {
+            circleCol = Color.green.opacity(0.85); iconName = "checkmark"; bgCol = Color.green.opacity(0.12); strokeCol = Color.green.opacity(0.55)
+        } else {
+            circleCol = Color.white.opacity(0.16); iconName = "headphones"; bgCol = Color.white.opacity(0.06); strokeCol = Color.white.opacity(0.14)
+        }
+        return preCallActionCard(
+            circleCol: circleCol,
+            iconName: iconName,
+            iconFg: iconFg,
+            title: step2Title,
+            subtitle: step2Subtitle,
+            bgCol: bgCol,
+            strokeCol: strokeCol,
+            action: { eng.toggleVoiceCheck(durationSeconds: 4) }
+        )
+    }
+
+    private func preCallActionCard(circleCol: Color, iconName: String, iconFg: Color, title: String, subtitle: String, bgCol: Color, strokeCol: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                ZStack {
+                    Circle().fill(circleCol).frame(width: 34, height: 34)
+                    Image(systemName: iconName).font(.system(size: 15, weight: .bold)).foregroundColor(iconFg)
+                }
+                VStack(alignment: .leading, spacing: 2.5) {
+                    Text(title)
+                        .font(.system(size: 12.5, weight: .heavy, design: .rounded))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Text(subtitle)
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundColor(.white.opacity(0.72))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, minHeight: 58, maxHeight: 58)
+            .background(RoundedRectangle(cornerRadius: 10).fill(bgCol))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(strokeCol, lineWidth: 1.15))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+struct HostedSimpleOrbWorkspace: NSViewRepresentable {
+    let eng: AudioAnalyzerEngine
+    let stream: MeterStreamState
+
+    func makeNSView(context: Context) -> NSHostingView<SimpleOrbStageView> {
+        let hv = NSHostingView(rootView: SimpleOrbStageView(eng: eng, stream: stream))
+        hv.sizingOptions = []
+        return hv
+    }
+
+    func updateNSView(_ nsView: NSHostingView<SimpleOrbStageView>, context: Context) {
+        nsView.rootView = SimpleOrbStageView(eng: eng, stream: stream)
+    }
+}
+
+struct SimpleOrbStageView: View {
+    @ObservedObject var eng: AudioAnalyzerEngine
+    @ObservedObject var stream: MeterStreamState
+
+    private var humanStatus: (String, Color) {
+        if eng.isGlobalMuted {
+            return (eng.tr("🔇 Микрофон выключен — собеседники вас не слышат (⌘⇧M)", "🔇 Microphone is muted (⌘⇧M)"), .red)
+        }
+        if eng.isScanning && eng.scanMode == "preCall7s" {
+            if eng.scanPhase == "quiet" {
+                return (eng.tr("🤫 Помолчите пару секунд — слушаю уровень шума за окном...", "🤫 Stay quiet — measuring outside street noise..."), .orange)
+            } else {
+                return (eng.tr("🗣 Говорите спокойно и негромко: «Раз, два, три, проверяю микрофон перед звонком»", "🗣 Speak calmly at your normal soft volume..."), .cyan)
+            }
+        }
+        if eng.voiceCheckPhase == "recording" {
+            return (eng.tr("🎙 Записываю 4 секунды вашего голоса для проверки...", "🎙 Recording 4 seconds of your voice..."), .red)
+        }
+        if eng.voiceCheckPhase == "playing" {
+            return (eng.tr("🎧 Слушайте в наушниках — так ваш голос сейчас звучит в звонке!", "🎧 Listen in headphones — this is how you sound on calls!"), .green)
+        }
+        if stream.isClipping {
+            return (eng.tr("⚠️ Чуть дальше от микрофона (слишком громкий пик)", "⚠️ Slightly further from mic (peak clipping)"), .orange)
+        }
+        if eng.isGateOpen && stream.shortTermLufs > -44 {
+            if stream.shortTermLufs < -24.0 {
+                return (eng.tr("💡 Совет для негромкой речи: подвиньтесь ближе к микрофону (10–15 см) — голос станет глубже", "💡 Tip for soft speech: move 10–15 cm from mic for deeper tone"), .cyan)
+            }
+            return (eng.tr("✅ Красивый бархатный голос — вас отлично слышно даже негромко!", "✅ Warm velvet voice — crystal clear even when speaking softly!"), Color(red: 0.32, green: 0.96, blue: 0.68))
+        }
+        return (eng.tr("🤫 В паузе чисто — шум за окном отсечён", "🤫 Clean silence in pauses — street noise blocked"), .white.opacity(0.60))
+    }
+
+    var body: some View {
+        let _ = stream.tick
+        let (msg, col) = humanStatus
+        VStack(spacing: 0) {
+            LiquidVoiceOrbCanvas(eng: eng, stream: stream)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            HStack(spacing: 7) {
+                Circle().fill(col).frame(width: 7, height: 7)
+                Text(msg)
+                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                    .foregroundColor(col)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 28)
+            .background(Color.white.opacity(0.04))
+            .overlay(RoundedRectangle(cornerRadius: 7).stroke(col.opacity(0.32), lineWidth: 0.8))
+            .cornerRadius(7)
+            .padding(.horizontal, 14)
+            .padding(.bottom, 7)
         }
     }
 }
@@ -5087,7 +5670,10 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         NSApp.mainMenu = mainMenu
     }
 
-    private func idealSize(for mode: MeterLayoutMode, drawer: Bool) -> NSSize {
+    private func idealSize(for mode: MeterLayoutMode, drawer: Bool, simple: Bool) -> NSSize {
+        if simple {
+            return NSSize(width: 780, height: 438)
+        }
         let baseH: CGFloat = mode == .bar ? 215 : 412
         let extra: CGFloat = drawer ? 178 : 0
         let w: CGFloat = 1140
@@ -5097,34 +5683,44 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
         setupMainMenu()
-        let isShotBar   = CommandLine.arguments.contains("--screenshot")
-        let isShotQuad  = CommandLine.arguments.contains("--screenshot-quad")
-        let isShotVoice = CommandLine.arguments.contains("--screenshot-voice")
+        let isShotBar    = CommandLine.arguments.contains("--screenshot")
+        let isShotQuad   = CommandLine.arguments.contains("--screenshot-quad")
+        let isShotVoice  = CommandLine.arguments.contains("--screenshot-voice")
+        let isShotSimple = CommandLine.arguments.contains("--screenshot-simple")
 
         let defaultFrame: NSRect
-        if isShotBar {
+        if isShotSimple {
+            defaultFrame = NSRect(x: 100, y: 100, width: 780, height: 438)
+        } else if isShotBar {
             defaultFrame = NSRect(x: 100, y: 100, width: 1140, height: 225)
         } else if isShotQuad || isShotVoice {
             defaultFrame = NSRect(x: 100, y: 100, width: 1140, height: 595)
+        } else if eng.simplePreCallMode, let scr = NSScreen.main?.visibleFrame {
+            let sz = idealSize(for: eng.layoutMode, drawer: eng.showRodeDrawer, simple: true)
+            let cx = eng.savedWindowFrame?.midX ?? scr.midX
+            let cy = eng.savedWindowFrame?.midY ?? scr.midY
+            let ox = max(scr.minX + 16, min(scr.maxX - sz.width - 16, cx - sz.width * 0.5))
+            let oy = max(scr.minY + 16, min(scr.maxY - sz.height - 16, cy - sz.height * 0.5))
+            defaultFrame = NSRect(x: ox, y: oy, width: sz.width, height: sz.height)
         } else if let saved = eng.savedWindowFrame,
                   NSScreen.screens.contains(where: { $0.visibleFrame.intersects(saved) }) {
             let minW = max(1130, saved.width)
             defaultFrame = NSRect(x: saved.origin.x, y: saved.origin.y, width: minW, height: saved.height)
         } else if let scr = NSScreen.main?.visibleFrame {
-            let sz = idealSize(for: eng.layoutMode, drawer: eng.showRodeDrawer)
+            let sz = idealSize(for: eng.layoutMode, drawer: eng.showRodeDrawer, simple: eng.simplePreCallMode)
             let w = min(sz.width, scr.width - 36); let h = min(sz.height, scr.height - 60)
             defaultFrame = NSRect(x: scr.midX - w / 2, y: scr.midY - h / 2, width: w, height: h)
         } else {
-            defaultFrame = NSRect(x: 100, y: 100, width: 1060, height: 590)
+            defaultFrame = NSRect(x: 100, y: 100, width: 780, height: 420)
         }
 
         window = FloatingMetersPanel(contentRect: defaultFrame, styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.delegate = self
-        window.title = "Mr. Audio Meters — RØDE NT1 5th Gen Studio"
+        window.title = "Mr. Audio Meters — Перед звонком (RØDE NT1)"
         window.titleVisibility = .visible
         window.titlebarAppearsTransparent = false
         window.isMovableByWindowBackground = false
-        window.minSize = NSSize(width: 780, height: 195)
+        window.minSize = NSSize(width: 720, height: 195)
         window.maxSize = NSSize(width: 2400, height: 1100)
         window.backgroundColor = NSColor(calibratedRed: 0.045, green: 0.050, blue: 0.068, alpha: 1.0)
         window.isReleasedWhenClosed = false
@@ -5139,13 +5735,17 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         eng.onAlwaysOnTopChanged = { [weak self] enabled in self?.applyAlwaysOnTop(enabled) }
         eng.onOpacityChanged = { [weak self] val in self?.window?.alphaValue = CGFloat(val) }
         eng.onLayoutChanged = { [weak self] mode, drawer in self?.animateResize(mode: mode, drawer: drawer) }
+        eng.onSimpleModeChanged = { [weak self] _ in
+            guard let self = self else { return }
+            self.animateResize(mode: self.eng.layoutMode, drawer: self.eng.showRodeDrawer)
+        }
         eng.onMuteStateChanged = { [weak self] muted in self?.updateMenuBarMuteIcon(muted) }
         eng.onNotchHudChanged = { [weak self] enabled in self?.applyNotchHud(enabled) }
         eng.onHideMainWindowToNotch = { [weak self] in self?.collapseMainWindowToNotch() }
         eng.onMenuBarMeterTick = { [weak self] in self?.refreshLiveMenuBarGraphic() }
         applyAlwaysOnTop(eng.alwaysOnTop)
 
-        if isShotBar || isShotQuad || isShotVoice {
+        if isShotBar || isShotQuad || isShotVoice || isShotSimple {
             window.makeKeyAndOrderFront(nil)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 guard let win = self?.window, let content = win.contentView else { NSApp.terminate(nil); return }
@@ -5154,7 +5754,7 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 if let rep = targetView.bitmapImageRepForCachingDisplay(in: targetView.bounds) {
                     targetView.cacheDisplay(in: targetView.bounds, to: rep)
                     if let png = rep.representation(using: .png, properties: [:]) {
-                        let fname = isShotVoice ? "audio_meters_voice.png" : (isShotQuad ? "audio_meters_quad.png" : "audio_meters_bar.png")
+                        let fname = isShotSimple ? "audio_meters_simple.png" : (isShotVoice ? "audio_meters_voice.png" : (isShotQuad ? "audio_meters_quad.png" : "audio_meters_bar.png"))
                         try? png.write(to: URL(fileURLWithPath: "\(NSHomeDirectory())/Desktop/PixelProCam/assets/screenshots/\(fname)"))
                     }
                 }
@@ -5261,7 +5861,7 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func animateResize(mode: MeterLayoutMode, drawer: Bool) {
         guard let win = window, let scr = NSScreen.main?.visibleFrame else { return }
-        let cur = win.frame; let target = idealSize(for: mode, drawer: drawer)
+        let cur = win.frame; let target = idealSize(for: mode, drawer: drawer, simple: eng.simplePreCallMode)
         let newW = min(target.width, scr.width - 32); let newH = min(target.height, scr.height - 40)
         let newX = max(scr.minX + 10, min(scr.maxX - newW - 10, cur.midX - newW / 2))
         let newY = max(scr.minY + 10, min(scr.maxY - newH - 10, cur.maxY - newH))
@@ -5341,6 +5941,8 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         rnItem.target = self; rnItem.state = eng.obsRnnoiseEnabled ? .on : .off; menu.addItem(rnItem)
 
         menu.addItem(NSMenuItem.separator())
+        let preCallItem = NSMenuItem(title: eng.tr("🪄 ① Подготовить голос к звонку (7с)", "🪄 ① Pre-Call Auto-Setup (7s)"), action: #selector(runPreCallSetup), keyEquivalent: "")
+        preCallItem.target = self; menu.addItem(preCallItem)
         let scanItem = NSMenuItem(title: eng.tr("⚡ Авто-подбор по шуму (5с)", "⚡ 5s Room Noise Auto-Scan"), action: #selector(runNoiseScan), keyEquivalent: "")
         scanItem.target = self; menu.addItem(scanItem)
         let clapItem = NSMenuItem(title: eng.tr("👏 Тест эха комнаты (RT60)", "👏 Clap Echo Test (RT60)"), action: #selector(runClapTest), keyEquivalent: "")
@@ -5426,6 +6028,7 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     @objc func toggleNotch()   { eng.toggleNotchHud() }
     @objc func doMute()        { eng.toggleGlobalMute() }
     @objc func doRnnoise()     { eng.toggleObsRnnoise() }
+    @objc func runPreCallSetup() { showWin(); eng.startSmartPreCallSetup() }
     @objc func runNoiseScan()  { showWin(); eng.startNoiseAutoScan(fullWithVoice: false) }
     @objc func runClapTest()   { showWin(); eng.startClapEchoTest() }
     @objc func runVoiceCheck() { showWin(); eng.toggleVoiceCheck() }
