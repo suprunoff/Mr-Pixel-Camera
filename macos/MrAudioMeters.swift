@@ -2031,7 +2031,7 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
             preferObsRnnoise: obsRnnoiseEnabled, dsp: rodeDsp
         )
         customProfiles.append(profile); activeProfileId = profile.id
-        newRoomName = ""; showSaveRoomPopover = false
+        newRoomName = ""; showSaveRoomPopover = false; showScanPopover = false
         scheduleSaveConfig()
         showToast(tr("💾 Комната «\(trimmed)» сохранена", "💾 Room '\(trimmed)' saved"))
     }
@@ -3016,6 +3016,7 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
             rt60Seconds: rt60, speechLufs: nil, peakSpeechDb: nil,
             suggestedDsp: dsp, suggestedRnnoise: obsRnnoiseEnabled, appliedToHardware: applied
         )
+        NSApp.activate(ignoringOtherApps: true)
         showScanPopover = true
     }
 
@@ -3138,6 +3139,7 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
             speechLufs: speechLufsOut, peakSpeechDb: speechPeakOut,
             suggestedDsp: dsp, suggestedRnnoise: wantRnnoise, appliedToHardware: willApply
         )
+        NSApp.activate(ignoringOtherApps: true)
         showScanPopover = true
     }
 
@@ -3532,18 +3534,27 @@ struct AudioMetersView: View {
                             }
                         }
 
-                        Button(action: { eng.showSaveRoomPopover.toggle() }) {
-                            HStack(spacing: 2.5) { Image(systemName: "plus"); Text(eng.tr("Комната", "Room")) }
+                        Button(action: {
+                            NSApp.activate(ignoringOtherApps: true)
+                            eng.showSaveRoomPopover.toggle()
+                        }) {
+                            HStack(spacing: 2.5) { Image(systemName: "plus"); Text(eng.tr("Комната", "Room")).lineLimit(1) }
                                 .font(.system(size: 10, weight: .semibold))
                                 .padding(.horizontal, 7).padding(.vertical, 3.5)
                                 .background(Color.white.opacity(0.06)).foregroundColor(.secondary).cornerRadius(5)
                         }
                         .buttonStyle(.plain)
+                        .fixedSize(horizontal: true, vertical: false)
                         .popover(isPresented: $eng.showSaveRoomPopover, arrowEdge: .bottom) {
                             VStack(alignment: .leading, spacing: 8) {
                                 Text(eng.tr("Сохранить текущую комнату", "Save Current Room Profile")).font(.system(size: 12, weight: .bold))
                                 TextField(eng.tr("Напр.: Кабинет (стройка), Спальня...", "e.g. Office, Bedroom..."), text: $eng.newRoomName)
-                                    .textFieldStyle(.roundedBorder).frame(width: 230)
+                                    .textFieldStyle(.roundedBorder).frame(width: 240)
+                                    .onSubmit {
+                                        if !eng.newRoomName.trimmingCharacters(in: .whitespaces).isEmpty {
+                                            eng.saveCurrentAsCustomRoom(name: eng.newRoomName)
+                                        }
+                                    }
                                 HStack {
                                     Spacer()
                                     Button(eng.tr("Отмена", "Cancel")) { eng.showSaveRoomPopover = false }.controlSize(.small)
@@ -3803,16 +3814,34 @@ struct AudioMetersView: View {
                 calRow("Big Bottom:", r.suggestedDsp.bigBottomEnabled ? "ON (\(Int(r.suggestedDsp.bigBottomDrivePct))%)" : "OFF")
                 calRow("OBS RNNoise:", r.suggestedRnnoise ? "ON (\(eng.tr("режет стройку в речи", "AI noise guard")))" : "OFF (\(eng.tr("чистый звук", "pure DSP")))")
                 Divider()
-                HStack {
-                    Button(eng.tr("+ Сохранить комнату", "+ Save Room")) { eng.showScanPopover = false; eng.showSaveRoomPopover = true }.buttonStyle(.bordered).controlSize(.small)
-                    Spacer()
+                HStack(spacing: 6) {
+                    TextField(eng.tr("Название комнаты (напр. Спальня, Кабинет)...", "Room name (e.g. Office)..."), text: $eng.newRoomName)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                        .onSubmit {
+                            let fallback = eng.newRoomName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                ? (r.rt60Seconds != nil ? eng.tr("Комната \(String(format: "%.2fс", r.rt60Seconds!))", "Room \(String(format: "%.2fs", r.rt60Seconds!))") : eng.tr("Моя комната", "My Room"))
+                                : eng.newRoomName
+                            eng.saveCurrentAsCustomRoom(name: fallback)
+                        }
+                    Button(eng.tr("💾 Сохранить комнату", "💾 Save Room")) {
+                        let fallback = eng.newRoomName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            ? (r.rt60Seconds != nil ? eng.tr("Комната \(String(format: "%.2fс", r.rt60Seconds!))", "Room \(String(format: "%.2fs", r.rt60Seconds!))") : eng.tr("Моя комната", "My Room"))
+                            : eng.newRoomName
+                        eng.saveCurrentAsCustomRoom(name: fallback)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
                     if !r.appliedToHardware {
-                        Button(eng.tr("Применить в RØDE NT1", "Apply to RØDE NT1")) { eng.applyRodeSettingsNow(r.suggestedDsp, label: r.environmentLabel) }.buttonStyle(.borderedProminent).controlSize(.small)
+                        Button(eng.tr("Применить", "Apply")) { eng.applyRodeSettingsNow(r.suggestedDsp, label: r.environmentLabel) }
+                            .buttonStyle(.bordered).controlSize(.small)
                     } else if eng.previousRodeDsp != nil {
-                        Button(eng.tr("↩ Откатить", "↩ Undo")) { eng.undoLastRodeChange(); eng.showScanPopover = false }.buttonStyle(.bordered).controlSize(.small)
+                        Button(eng.tr("↩ Откат", "↩ Undo")) { eng.undoLastRodeChange(); eng.showScanPopover = false }
+                            .buttonStyle(.bordered).controlSize(.small)
                     }
                 }
-            }.padding(14).frame(width: 450)
+            }.padding(14).frame(width: 465)
         } else {
             Text(eng.tr("Нажмите «Шум 5с» или «Эхо» для замера", "Click Noise 5s or Echo to scan")).padding(12)
         }
@@ -4602,18 +4631,27 @@ struct RodeDSPDrawerView: View {
                             }
                         }
 
-                        Button(action: { eng.showSaveMicPresetPopover.toggle() }) {
-                            HStack(spacing: 2.5) { Image(systemName: "plus"); Text(eng.tr("Пресет", "Preset")) }
+                        Button(action: {
+                            NSApp.activate(ignoringOtherApps: true)
+                            eng.showSaveMicPresetPopover.toggle()
+                        }) {
+                            HStack(spacing: 2.5) { Image(systemName: "plus"); Text(eng.tr("Пресет", "Preset")).lineLimit(1) }
                                 .font(.system(size: 9.5, weight: .semibold))
                                 .padding(.horizontal, 7).padding(.vertical, 3)
                                 .background(Color.white.opacity(0.06)).foregroundColor(.secondary).cornerRadius(4.5)
                         }
                         .buttonStyle(.plain)
+                        .fixedSize(horizontal: true, vertical: false)
                         .popover(isPresented: $eng.showSaveMicPresetPopover, arrowEdge: .top) {
                             VStack(alignment: .leading, spacing: 8) {
                                 Text(eng.tr("Сохранить пресет микрофона", "Save RØDE Mic Preset")).font(.system(size: 12, weight: .bold))
                                 TextField(eng.tr("Напр.: Мой дикторский, Стрим...", "e.g. Broadcast, Stream..."), text: $eng.newMicPresetName)
                                     .textFieldStyle(.roundedBorder).frame(width: 235)
+                                    .onSubmit {
+                                        if !eng.newMicPresetName.trimmingCharacters(in: .whitespaces).isEmpty {
+                                            eng.saveCurrentAsCustomMicPreset(name: eng.newMicPresetName)
+                                        }
+                                    }
                                 HStack {
                                     Spacer()
                                     Button(eng.tr("Отмена", "Cancel")) { eng.showSaveMicPresetPopover = false }.controlSize(.small)
@@ -5025,6 +5063,18 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         appMenu.addItem(qItem)
         appMenuItem.submenu = appMenu
 
+        let editMenuItem = NSMenuItem()
+        mainMenu.addItem(editMenuItem)
+        let editMenu = NSMenu(title: eng.tr("Правка", "Edit"))
+        editMenu.addItem(withTitle: eng.tr("Отменить", "Undo"), action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: eng.tr("Повторить", "Redo"), action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(NSMenuItem.separator())
+        editMenu.addItem(withTitle: eng.tr("Вырезать", "Cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: eng.tr("Копировать", "Copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: eng.tr("Вставить", "Paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: eng.tr("Выбрать все", "Select All"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+
         let winMenuItem = NSMenuItem()
         mainMenu.addItem(winMenuItem)
         let winMenu = NSMenu(title: eng.tr("Окно", "Window"))
@@ -5327,9 +5377,19 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         quitItem.target = self; menu.addItem(quitItem)
     }
 
-    func windowDidMove(_ notification: Notification)   { eng.savedWindowFrame = window.frame; eng.scheduleSaveConfig() }
-    func windowDidResize(_ notification: Notification) { eng.savedWindowFrame = window.frame; eng.scheduleSaveConfig() }
-    func windowWillClose(_ notification: Notification) { quitApp() }
+    func windowDidMove(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === window else { return }
+        eng.savedWindowFrame = window.frame; eng.scheduleSaveConfig()
+    }
+    func windowDidResize(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === window else { return }
+        eng.savedWindowFrame = window.frame; eng.scheduleSaveConfig()
+    }
+    func windowWillClose(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === window, !hiddenToNotchOnly else { return }
+        AudioLogger.shared.log("APP", "Main studio window closed by user — quitting")
+        quitApp()
+    }
 
     private func performFastCleanup() {
         guard !isTerminating else { return }
@@ -5355,8 +5415,11 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         return true
     }
 
+    // IMPORTANT: Main studio window is an NSPanel (for full-screen overlay support), which AppKit
+    // excludes from its regular NSWindow count. Returning true here would make AppKit terminate the
+    // app whenever any transient _NSPopoverWindow closes! Explicit main-window close is handled in windowWillClose.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        return !hiddenToNotchOnly
+        return false
     }
 
     @objc func showWin()       { hiddenToNotchOnly = false; window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
