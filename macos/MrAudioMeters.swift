@@ -1682,6 +1682,8 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
     private var pendingAutopilotQueuedAt: Date = .distantPast
     private var pendingAssistantDsp: RodeDSPSettings? = nil
     private var pendingAssistantLabel: String = ""
+    var notchFlashLabel: String = ""
+    var notchFlashUntil: Date = .distantPast
 
     // Log Frequency Tables
     private var specBinRanges: [(Int, Int)] = []
@@ -1845,7 +1847,12 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
         showTargetCurve = c.showTargetCurve
         showVocalZones = c.showVocalZones
         showRodeDrawer = c.showRodeDrawer
-        if let nh = c.notchHudEnabled {
+        let isShotRun = CommandLine.arguments.contains("--screenshot") || CommandLine.arguments.contains("--screenshot-quad") || CommandLine.arguments.contains("--screenshot-voice") || CommandLine.arguments.contains("--screenshot-simple")
+        if !isShotRun && !UserDefaults.standard.bool(forKey: "mr_audio_notch_restored_v33_live") {
+            UserDefaults.standard.set(true, forKey: "mr_audio_notch_restored_v33_live")
+            notchHudEnabled = true
+            DispatchQueue.main.async { [weak self] in self?.saveConfigNow() }
+        } else if let nh = c.notchHudEnabled {
             notchHudEnabled = nh
         } else {
             notchHudEnabled = true
@@ -2860,6 +2867,8 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
                 lastAutopilotAdjustTime = now
                 assistantAccentKind = 1
                 assistantStatusText = queuedMsg
+                notchFlashLabel = "АВТО \(Int(queuedDsp.inputGainDb))dB"
+                notchFlashUntil = now.addingTimeInterval(4.0)
                 if rodeConnected {
                     applyRodeSettingsNow(queuedDsp, label: nil)
                 } else {
@@ -3117,6 +3126,8 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
                 if liveAutopilotEnabled || autoAdaptiveGuard {
                     lastAutoGuardApplyTime = now
                     assistantAccentKind = 1
+                    notchFlashLabel = wantHpf150 ? "ЩИТ 150Hz" : "БАС 75Hz"
+                    notchFlashUntil = now.addingTimeInterval(4.0)
                     assistantStatusText = wantHpf150
                         ? tr("🤖 Автопилот: шум за окном вырос → включил фильтр 150 Hz и Gate \(Int(targetGate)) dB",
                              "🤖 Autopilot: street noise rose → enabled 150Hz HPF & Gate \(Int(targetGate)) dB")
@@ -3428,6 +3439,8 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
         let voiceBadge = tr("Тихий голос усилен (Gain \(Int(newGain))dB + Бархат)", "Soft voice boosted (Gain \(Int(newGain))dB + Velvet)")
         preCallSummaryText = "\(streetBadge) • \(voiceBadge)"
         preCallStep1Done = true
+        notchFlashLabel = "✓ ГОТОВО"
+        notchFlashUntil = Date().addingTimeInterval(4.5)
 
         if rodeConnected {
             applyRodeSettingsNow(dsp, label: tr("Готово к звонку", "Pre-Call Ready"))
@@ -4460,21 +4473,45 @@ struct SimplePreCallView: View {
 
                 Spacer(minLength: 4)
 
-                // Hide to MacBook Notch Island
-                Button(action: { eng.hideMainWindowToNotch() }) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "menubar.dock.rectangle")
-                        Text(eng.tr("В чёлку", "To Notch")).lineLimit(1)
+                // MacBook Notch Dynamic Island Toggle + Collapse-to-Notch!
+                HStack(spacing: 3) {
+                    Button(action: { eng.toggleNotchHud() }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "menubar.dock.rectangle")
+                            Text(eng.notchHudEnabled ? eng.tr("Чёлка ВКЛ", "Notch ON") : eng.tr("Чёлка", "Notch"))
+                                .lineLimit(1)
+                        }
+                        .font(.system(size: 10, weight: .bold))
+                        .padding(.horizontal, 8).padding(.vertical, 4.5)
+                        .background(eng.notchHudEnabled ? Color.cyan.opacity(0.24) : Color.white.opacity(0.07))
+                        .foregroundColor(eng.notchHudEnabled ? .cyan : .secondary)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(eng.notchHudEnabled ? Color.cyan.opacity(0.65) : Color.clear, lineWidth: 0.9)
+                        )
+                        .cornerRadius(6)
                     }
-                    .font(.system(size: 10, weight: .bold))
-                    .padding(.horizontal, 8).padding(.vertical, 4.5)
-                    .background(Color.cyan.opacity(0.16))
-                    .foregroundColor(.cyan)
-                    .cornerRadius(6)
+                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .help(eng.tr("Включить / выключить живой индикатор с Автопилотом вокруг чёлки MacBook (невидим на демонстрации экрана)",
+                                 "Toggle MacBook Notch Dynamic Island with Live Autopilot status"))
+
+                    if eng.notchHudEnabled {
+                        Button(action: { eng.hideMainWindowToNotch() }) {
+                            Image(systemName: "arrow.up.and.line.horizontal.and.arrow.down")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .padding(.horizontal, 6).padding(.vertical, 5)
+                                .background(Color.cyan.opacity(0.15))
+                                .foregroundColor(.cyan)
+                                .cornerRadius(6)
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .help(eng.tr("Убрать это окно — оставить только чёлку с Автопилотом (клик справа по чёлке вернёт окно)",
+                                     "Hide main window and leave only MacBook Notch Autopilot Island active"))
+                    }
                 }
-                .buttonStyle(.plain)
                 .fixedSize(horizontal: true, vertical: false)
-                .help(eng.tr("Убрать окно и оставить только живую волну в чёлке MacBook на время звонка", "Hide window and keep only MacBook Notch wave during your call"))
 
                 // Hardware Mute (⌘⇧M)
                 Button(action: { eng.toggleGlobalMute() }) {
@@ -5326,39 +5363,77 @@ struct NotchVoiceIslandView: View {
         ZStack {
             Canvas { ctx, size in
                 let shape = islandPath(in: size)
+                let muted = eng.isGlobalMuted
+                let clip = stream.isClipping
+                let isFlashing = Date() < eng.notchFlashUntil && !eng.notchFlashLabel.isEmpty
+                let speakingGood = !muted && !clip && eng.isGateOpen && stream.shortTermLufs >= -23.5
+
+                let rimCol: Color
+                if muted {
+                    rimCol = Color.red.opacity(0.55)
+                } else if isFlashing {
+                    rimCol = Color(red: 0.72, green: 0.50, blue: 1.0).opacity(0.65)
+                } else if speakingGood {
+                    rimCol = Color(red: 0.30, green: 0.95, blue: 0.68).opacity(0.32)
+                } else {
+                    rimCol = Color.white.opacity(0.12)
+                }
+
                 ctx.fill(shape, with: .color(.black))
-                ctx.stroke(shape, with: .color(Color.white.opacity(0.11)), lineWidth: 0.7)
+                ctx.stroke(shape, with: .color(rimCol), lineWidth: 0.85)
 
                 let earPad: CGFloat = hasHardwareNotch ? 10 : 6
                 let midY = size.height * 0.52
-                let muted = eng.isGlobalMuted
-                let clip = stream.isClipping
 
-                // LEFT WING: Mini Liquid Voice Orb + LUFS / Mute Status
+                // LEFT WING: Mini Liquid Voice Orb + Human Autopilot Status ("✓ ХОРОШО" / "✓ АВТО" / "АВТО 45dB")
                 let orbX = earPad + 12
-                let orbR: CGFloat = muted ? 5.2 : (5.2 + CGFloat(stream.voiceClarity) * 2.2)
-                let orbCol: Color = muted ? .red : (clip ? .orange : (eng.isGateOpen ? Color(red: 0.24, green: 0.94, blue: 0.85) : Color.white.opacity(0.30)))
-                ctx.fill(Path(ellipseIn: CGRect(x: orbX - orbR * 1.5, y: midY - orbR * 1.5, width: orbR * 3.0, height: orbR * 3.0)), with: .color(orbCol.opacity(0.22)))
-                ctx.fill(Path(ellipseIn: CGRect(x: orbX - orbR, y: midY - orbR, width: orbR * 2, height: orbR * 2)), with: .color(orbCol))
-
+                let orbR: CGFloat = muted ? 5.0 : (5.0 + CGFloat(stream.voiceClarity) * 2.1)
+                let orbCol: Color
                 let statusStr: String
                 let statusCol: Color
+
                 if muted {
+                    orbCol = .red
                     statusStr = "MUTE"
                     statusCol = .red
                 } else if clip {
-                    statusStr = "CLIP"
+                    orbCol = .orange
+                    statusStr = eng.tr("ГРОМКО", "HOT")
                     statusCol = .orange
-                } else if eng.isGateOpen && stream.shortTermLufs > -48 {
-                    statusStr = String(format: "%.0f dB", stream.shortTermLufs)
-                    statusCol = abs(stream.shortTermLufs - eng.loudnessTarget.lufs) <= 3.5 ? Color(red: 0.35, green: 0.96, blue: 0.65) : .white.opacity(0.92)
+                } else if isFlashing {
+                    orbCol = Color(red: 0.80, green: 0.56, blue: 1.0)
+                    statusStr = eng.notchFlashLabel
+                    statusCol = Color(red: 0.88, green: 0.72, blue: 1.0)
+                } else if !eng.assistantActionLabel.isEmpty {
+                    orbCol = .orange
+                    statusStr = eng.tr("ТИХО ↗", "BOOST")
+                    statusCol = .orange
+                } else if eng.isGateOpen && stream.shortTermLufs > -46 {
+                    if stream.shortTermLufs < -23.5 {
+                        orbCol = .cyan
+                        statusStr = eng.tr("БЛИЖЕ", "CLOSER")
+                        statusCol = .cyan
+                    } else {
+                        orbCol = Color(red: 0.28, green: 0.96, blue: 0.68)
+                        statusStr = eng.tr("✓ ХОРОШО", "✓ GOOD")
+                        statusCol = Color(red: 0.36, green: 0.98, blue: 0.72)
+                    }
                 } else {
-                    statusStr = "RØDE"
-                    statusCol = .white.opacity(0.45)
+                    orbCol = eng.liveAutopilotEnabled
+                        ? Color(red: 0.66, green: 0.52, blue: 1.0).opacity(0.80)
+                        : Color.white.opacity(0.35)
+                    statusStr = eng.liveAutopilotEnabled ? eng.tr("✓ АВТО", "✓ AUTO") : eng.tr("✓ ТИХО", "✓ QUIET")
+                    statusCol = eng.liveAutopilotEnabled
+                        ? Color(red: 0.82, green: 0.72, blue: 1.0).opacity(0.90)
+                        : Color.white.opacity(0.55)
                 }
+
+                ctx.fill(Path(ellipseIn: CGRect(x: orbX - orbR * 1.5, y: midY - orbR * 1.5, width: orbR * 3.0, height: orbR * 3.0)), with: .color(orbCol.opacity(0.24)))
+                ctx.fill(Path(ellipseIn: CGRect(x: orbX - orbR, y: midY - orbR, width: orbR * 2, height: orbR * 2)), with: .color(orbCol))
+
                 ctx.draw(
-                    Text(statusStr).font(.system(size: 9.5, weight: .heavy, design: .monospaced)).foregroundColor(statusCol),
-                    at: CGPoint(x: earPad + 54, y: midY)
+                    Text(statusStr).font(.system(size: 9.0, weight: .heavy, design: .rounded)).foregroundColor(statusCol),
+                    at: CGPoint(x: earPad + 59, y: midY)
                 )
 
                 // RIGHT WING: 8 Silky Symmetric Vocal Frequency Bars
@@ -5977,7 +6052,7 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     private func idealSize(for mode: MeterLayoutMode, drawer: Bool, simple: Bool) -> NSSize {
         if simple {
-            return NSSize(width: 800, height: 470)
+            return NSSize(width: 825, height: 470)
         }
         let baseH: CGFloat = mode == .bar ? 215 : 412
         let extra: CGFloat = drawer ? 178 : 0
@@ -5995,7 +6070,7 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
         let defaultFrame: NSRect
         if isShotSimple {
-            defaultFrame = NSRect(x: 100, y: 100, width: 800, height: 470)
+            defaultFrame = NSRect(x: 100, y: 100, width: 825, height: 470)
         } else if isShotBar {
             defaultFrame = NSRect(x: 100, y: 100, width: 1140, height: 225)
         } else if isShotQuad || isShotVoice {
@@ -6092,8 +6167,8 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         guard let scr = targetScreen else { return }
         let safeTop = scr.safeAreaInsets.top
         let hasNotch = safeTop > 0
-        let leftWing: CGFloat = 90
-        let rightWing: CGFloat = 90
+        let leftWing: CGFloat = 104
+        let rightWing: CGFloat = 96
         let notchGap: CGFloat
         let panelW: CGFloat
         let panelH: CGFloat
@@ -6149,6 +6224,7 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         hv.sizingOptions = []
         panel.contentView = hv
         panel.orderFrontRegardless()
+        AudioLogger.shared.log("NOTCH", "Dynamic Island Autopilot HUD active at \(NSStringFromRect(rect)) (hasNotch=\(hasNotch))")
     }
 
     func collapseMainWindowToNotch() {
