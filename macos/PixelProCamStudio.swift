@@ -615,7 +615,10 @@ final class StudioController: NSObject, ObservableObject, URLSessionWebSocketDel
         }
         coreAudioListenerBlock = block
         AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, DispatchQueue.main, block)
-        NotificationCenter.default.addObserver(forName: AVCaptureDevice.wasConnectedNotification, object: nil, queue: .main) { [weak self] _ in
+        NotificationCenter.default.addObserver(forName: AVCaptureDevice.wasConnectedNotification, object: nil, queue: .main) { [weak self] note in
+            if let dev = note.object as? AVCaptureDevice, dev.hasMediaType(.video) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.50) { self?.syncPixelDeviceUIDToOBS() }
+            }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { self?.refreshRodeDirectConnectionAndVu() }
         }
         NotificationCenter.default.addObserver(forName: AVCaptureDevice.wasDisconnectedNotification, object: nil, queue: .main) { [weak self] _ in
@@ -820,11 +823,47 @@ final class StudioController: NSObject, ObservableObject, URLSessionWebSocketDel
 
     private func configureInitialObsStudioSettings() {
         sendOBSRequest(type: "SetRecordDirectory", data: ["recordDirectory": capturesDir], id: "init_rec_dir")
-        sendOBSRequest(type: "StartVirtualCam", data: [:], id: "init_start_vcam")
+        syncPixelDeviceUIDToOBS()
         sendOBSRequest(type: "GetVideoSettings", data: [:], id: "init_video_settings")
         sendOBSRequest(type: "GetSourceFilterList", data: ["sourceName": "Pixel 10 Pro"], id: "init_source_filters")
         sendOBSRequest(type: "GetInputList", data: [:], id: "init_check_rode_input")
         applyRodeLipSyncImmediate()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
+            self?.ensureVirtualCamActive()
+        }
+    }
+
+    func ensureVirtualCamActive() {
+        guard obsConnected else { return }
+        sendOBSRequest(type: "GetVirtualCamStatus", data: [:], id: "check_vcam_status")
+    }
+
+    func detectPixelUVCDevice() -> (uid: String, name: String)? {
+        let session = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.external],
+            mediaType: .video,
+            position: .unspecified
+        )
+        if let dev = session.devices.first(where: {
+            $0.uniqueID.lowercased().contains("18d14eee")
+            || $0.localizedName.localizedCaseInsensitiveContains("Pixel")
+        }) {
+            return (dev.uniqueID, dev.localizedName)
+        }
+        return nil
+    }
+
+    func syncPixelDeviceUIDToOBS() {
+        guard obsConnected, let dev = detectPixelUVCDevice() else { return }
+        FileLogger.shared.log("CAMERA", "Syncing live Pixel UVC UID '\(dev.uid)' (\(dev.name)) to OBS")
+        sendOBSRequest(type: "SetInputSettings", data: [
+            "inputName": "Pixel 10 Pro",
+            "inputSettings": [
+                "device": dev.uid,
+                "device_name": dev.name
+            ],
+            "overlay": true
+        ], id: "sync_pixel_uvc_uid")
     }
 
     private func handleObsResponse(reqId: String, data: [String: Any]) {
@@ -983,6 +1022,12 @@ final class StudioController: NSObject, ObservableObject, URLSessionWebSocketDel
                 self.ensureCinemaShaderFilters()
                 self.onStatusChangeForMenuBar?()
             }
+        } else if reqId == "check_vcam_status" {
+            let active = (data["outputActive"] as? Bool) ?? false
+            if !active {
+                FileLogger.shared.log("VCAM", "Virtual Camera inactive -> starting via WebSocket")
+                sendOBSRequest(type: "StartVirtualCam", data: [:], id: "ws_start_vcam")
+            }
         } else if reqId == "vision_frame_shot" {
             if let imgStr = data["imageData"] as? String {
                 self.processVisionFaceDetection(base64DataUri: imgStr)
@@ -1086,11 +1131,10 @@ final class StudioController: NSObject, ObservableObject, URLSessionWebSocketDel
             FileLogger.shared.log("OBS-AUTO", "OBS.app not found in /Applications")
             return
         }
-        FileLogger.shared.log("OBS-AUTO", "Auto-launching OBS Studio (--startvirtualcam)")
+        FileLogger.shared.log("OBS-AUTO", "Auto-launching OBS Studio")
         let cfg = NSWorkspace.OpenConfiguration()
         cfg.activates = false
         cfg.hides = false
-        cfg.arguments = ["--startvirtualcam"]
         NSWorkspace.shared.openApplication(at: obsAppURL, configuration: cfg) { [weak self] _, err in
             if let err = err {
                 FileLogger.shared.log("OBS-ERR", "Failed to auto-launch OBS: \(err.localizedDescription)")
@@ -1120,11 +1164,15 @@ final class StudioController: NSObject, ObservableObject, URLSessionWebSocketDel
         ])
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
             guard let self = self else { return }
+            let liveDev = self.detectPixelUVCDevice()
+            let devUid = liveDev?.uid ?? "0x10000018d14eee"
+            let devName = liveDev?.name ?? "Pixel 10 Pro"
+            FileLogger.shared.log("CAMERA", "Rebinding OBS Pixel input to live UID: \(devUid)")
             self.sendOBSRequest(type: "SetInputSettings", data: [
                 "inputName": "Pixel 10 Pro",
                 "inputSettings": [
-                    "device": "0x10000018d14eee",
-                    "device_name": "Pixel 10 Pro",
+                    "device": devUid,
+                    "device_name": devName,
                     "use_preset": false,
                     "input_format": 2,
                     "color_space": 2,
@@ -1136,7 +1184,7 @@ final class StudioController: NSObject, ObservableObject, URLSessionWebSocketDel
                 ],
                 "overlay": true
             ])
-            self.sendOBSRequest(type: "StartVirtualCam", data: [:], id: "ensure_vcam")
+            self.ensureVirtualCamActive()
         }
     }
 
@@ -2011,9 +2059,9 @@ final class StudioController: NSObject, ObservableObject, URLSessionWebSocketDel
                     if self.pixelConnected != connected {
                         self.pixelConnected = connected
                         if connected && wasDisconnected && self.obsConnected {
-                            // Never yank OBS device or reset Pixel USB gadget on reconnect —
-                            // OBS macos-avcapture-fast natively reconnects UVC; only ensure VirtualCam is up.
-                            self.sendOBSRequest(type: "StartVirtualCam", data: [:], id: "ensure_vcam_hotplug")
+                            // Update Pixel UVC UID in case user plugged into another USB-C port, and verify VirtualCam.
+                            self.syncPixelDeviceUIDToOBS()
+                            self.ensureVirtualCamActive()
                         }
                     }
                     if connected && self.pixelScreenUnlocked != unlocked {
