@@ -1387,6 +1387,7 @@ struct AudioMetersConfig: Codable {
     var showRodeDrawer: Bool
     var notchHudEnabled: Bool?
     var simplePreCallMode: Bool?
+    var liveAutopilotEnabled: Bool?
     var autoAdaptiveGuard: Bool
     var activeProfileId: String?
     var customProfiles: [RoomAudioProfile]
@@ -1558,8 +1559,12 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
     static let lufsHistoryCount = 96
     static let stereoPointsCount = 90
 
-    // Acoustic Scan / Calibration / Clap RT60 Echo Test State
+    // Acoustic Scan / Calibration / Clap RT60 Echo Test / Live AI Autopilot State
     @Published var simplePreCallMode: Bool = true
+    @Published var liveAutopilotEnabled: Bool = true
+    @Published var assistantStatusText: String = "🤖 Автопилот ВКЛ: сам балансирует дистанцию голоса и шум за окном"
+    @Published var assistantActionLabel: String = ""
+    @Published var assistantAccentKind: Int = 0
     @Published var preCallStep1Done: Bool = false
     @Published var preCallStep2Done: Bool = false
     @Published var preCallSummaryText: String = ""
@@ -1667,6 +1672,17 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
     private var preScanBaselineGainDb: Double = 42.0
     private var safeSoftVoiceGateCeilingDb: Double = -35.0
 
+    // Live Smart Assistant & Distance/Loudness Autopilot Accumulators
+    private var apVoicedLufs: [Float] = []
+    private var apVoicedRms: [Float] = []
+    private var apVoicedProximityDiff: [Float] = []
+    private var apVoicedPeakMax: Float = -60.0
+    private var lastAutopilotAdjustTime: Date = .distantPast
+    private var pendingAutopilotAutoApply: (RodeDSPSettings, String)? = nil
+    private var pendingAutopilotQueuedAt: Date = .distantPast
+    private var pendingAssistantDsp: RodeDSPSettings? = nil
+    private var pendingAssistantLabel: String = ""
+
     // Log Frequency Tables
     private var specBinRanges: [(Int, Int)] = []
     private var specBandCenterHz: [Float] = []
@@ -1719,8 +1735,11 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
         if isShot {
             if CommandLine.arguments.contains("--screenshot-simple") {
                 simplePreCallMode = true
+                liveAutopilotEnabled = true
                 preCallStep1Done = true
                 preCallSummaryText = "Улица отсечена (HPF 150Hz) • Тихий голос усилен (+45dB)"
+                assistantStatusText = "🤖 Автопилот: вы говорите дальше (30 см) → плавно поднял Gain до 45 dB (+теплота)"
+                assistantAccentKind = 1
             } else if CommandLine.arguments.contains("--screenshot") {
                 simplePreCallMode = false; layoutMode = .bar; showRodeDrawer = false
             } else if CommandLine.arguments.contains("--screenshot-voice") {
@@ -1833,7 +1852,11 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
             layoutMode = .voice
         }
         simplePreCallMode = c.simplePreCallMode ?? true
-        autoAdaptiveGuard = c.autoAdaptiveGuard
+        liveAutopilotEnabled = c.liveAutopilotEnabled ?? true
+        autoAdaptiveGuard = c.liveAutopilotEnabled ?? true
+        assistantStatusText = liveAutopilotEnabled
+            ? tr("🤖 Автопилот ВКЛ: сам балансирует дистанцию голоса и шум за окном", "🤖 Autopilot ON: auto-balances voice distance & street noise")
+            : tr("💡 Советник ВКЛ: подскажет в 1 клик, если голос станет тихо или шумно", "💡 Advisor ON: suggests 1-click fixes if too quiet or noisy")
         activeProfileId = c.activeProfileId ?? ""
         customProfiles = c.customProfiles
         activeMicPresetId = c.activeMicPresetId ?? ""
@@ -1864,7 +1887,7 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
             showWaveform: showWaveform, showOscilloscope: showOscilloscope, showSpectrum: showSpectrum,
             showSpectrogram: showSpectrogram, showLoudness: showLoudness, showStereo: showStereo,
             showTargetCurve: showTargetCurve, showVocalZones: showVocalZones, showRodeDrawer: showRodeDrawer,
-            notchHudEnabled: notchHudEnabled, simplePreCallMode: simplePreCallMode, autoAdaptiveGuard: autoAdaptiveGuard,
+            notchHudEnabled: notchHudEnabled, simplePreCallMode: simplePreCallMode, liveAutopilotEnabled: liveAutopilotEnabled, autoAdaptiveGuard: autoAdaptiveGuard,
             activeProfileId: activeProfileId, customProfiles: customProfiles,
             activeMicPresetId: activeMicPresetId, customMicPresets: customMicPresets,
             slotADsp: slotADsp, slotBDsp: slotBDsp, windowOpacity: windowOpacity, lang: lang,
@@ -1978,12 +2001,54 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
         scheduleRodeHardwareWrite(immediate: false)
     }
 
+    func toggleLiveAutopilot() {
+        liveAutopilotEnabled.toggle()
+        autoAdaptiveGuard = liveAutopilotEnabled
+        pendingAutopilotAutoApply = nil
+        pendingAssistantDsp = nil
+        assistantActionLabel = ""
+        assistantAccentKind = 0
+        assistantStatusText = liveAutopilotEnabled
+            ? tr("🤖 Автопилот ВКЛ: сам плавно держит громкость голоса и отсекает улицу", "🤖 Autopilot ON: auto-balances voice distance & street noise")
+            : tr("💡 Режим Советника: сам не крутит ручки, а предлагает поправить в 1 клик", "💡 Advisor Mode: suggests 1-click fixes instead of auto-changing")
+        scheduleSaveConfig()
+    }
+
+    func acceptAssistantSuggestion() {
+        guard let next = pendingAssistantDsp else { return }
+        let lbl = pendingAssistantLabel
+        pendingAssistantDsp = nil
+        assistantActionLabel = ""
+        assistantAccentKind = 1
+        assistantStatusText = "✓ \(lbl)"
+        lastAutopilotAdjustTime = Date()
+        if rodeConnected {
+            applyRodeSettingsNow(next, label: lbl)
+        } else {
+            rodeDsp = next
+        }
+        scheduleSaveConfig()
+    }
+
     func applyRodeSettingsNow(_ target: RodeDSPSettings, label: String? = nil) {
         if isGlobalMuted {
             isGlobalMuted = false
             obsBridge.setObsMicMuted(false)
             onMuteStateChanged?(false)
         }
+        let deltaGain = Float(target.inputGainDb - rodeDsp.inputGainDb)
+        if abs(deltaGain) >= 0.5 {
+            noiseFloorEstimate += deltaGain
+            safeSoftVoiceGateCeilingDb = max(-48.0, min(-32.0, safeSoftVoiceGateCeilingDb + Double(deltaGain)))
+            for idx in 0..<guardQuietSamples.count { guardQuietSamples[idx] += deltaGain }
+        }
+        apVoicedLufs.removeAll(keepingCapacity: true)
+        apVoicedRms.removeAll(keepingCapacity: true)
+        apVoicedProximityDiff.removeAll(keepingCapacity: true)
+        apVoicedPeakMax = -60.0
+        pendingAssistantDsp = nil
+        assistantActionLabel = ""
+
         previousRodeDsp = rodeDsp
         rodeDsp = target
         if activeABSlot == "A" { slotADsp = target } else { slotBDsp = target }
@@ -2740,50 +2805,10 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
             }
         }
 
-        guardTick += 1
-        // Only collect background room noise during true unvoiced pauses (never mistake soft speech for room noise!)
-        if !nextGateOpen && curRmsDb < -35.0 && !isScanning && sourceMode == .microphone && !isGlobalMuted {
-            guardQuietSamples.append(curRmsDb); guardRumbleSamples.append(curRumbleDb)
-            if guardQuietSamples.count > 90 { guardQuietSamples.removeFirst() }
-            if guardRumbleSamples.count > 90 { guardRumbleSamples.removeFirst() }
-        }
-        if guardTick >= 30 {
-            guardTick = 0
-            let nextStatus: String
-            if noiseFloorEstimate > -41.0 || rumbleEstimate > -50.0 { nextStatus = tr("⚠ Шум/Стройка", "⚠ High Noise") }
-            else if noiseFloorEstimate > -48.0 { nextStatus = tr("Умеренный фон", "Moderate") }
-            else { nextStatus = tr("Тихо", "Quiet") }
-            if liveNoiseStatus != nextStatus { liveNoiseStatus = nextStatus }
-            if abs(noiseFloorEstimate - uiNoiseFloorDb) >= 0.5 { uiNoiseFloorDb = noiseFloorEstimate }
-            refreshRodeStreamFormatBadge()
-
-            if autoAdaptiveGuard && rodeConnected && !isScanning && !isGlobalMuted && sourceMode == .microphone && guardQuietSamples.count >= 60 {
-                let now = Date()
-                if now.timeIntervalSince(lastAutoGuardApplyTime) > 6.0 {
-                    let sortedRms = guardQuietSamples.sorted()
-                    let p40Floor = Double(sortedRms[Int(Double(sortedRms.count) * 0.40)])
-                    let p90Noise = Double(sortedRms[Int(Double(sortedRms.count) * 0.90)])
-                    let meanRumble = Double(guardRumbleSamples.reduce(0, +)) / Double(guardRumbleSamples.count)
-                    // Never push Gate above safeSoftVoiceGateCeilingDb so soft/quiet speech is never chopped!
-                    let targetGate = max(-50.0, min(safeSoftVoiceGateCeilingDb, max(p40Floor + 6.0, p90Noise + 1.5).rounded()))
-                    let wantHpf150 = (meanRumble > -52.0 || p40Floor > -44.0)
-                    let targetHpf = wantHpf150 ? 2 : 1
-                    if abs(targetGate - rodeDsp.gateThresholdDb) >= 3.0 || targetHpf != rodeDsp.hpfMode {
-                        lastAutoGuardApplyTime = now
-                        var next = rodeDsp; next.gateEnabled = true; next.gateThresholdDb = targetGate; next.hpfMode = targetHpf
-                        if obsConnected { obsBridge.setRnnoiseEnabled(wantHpf150 && p40Floor > -43.0) }
-                        applyRodeSettingsNow(next, label: tr("Авто-защита: HPF \(next.hpfLabel), Gate \(Int(targetGate)) dB", "Auto-adapted"))
-                    }
-                }
-            }
-        }
-
-        liveRumbleDb = rumbleEstimate
-
-        // Real-Time Vocal Intelligence: HPS Fundamental Pitch + 2D Sweet-Spot + Liquid Orb + Notch Bars
-        let voicedActive = !isGlobalMuted && nextGateOpen && curRmsDb > -45.0
+        // Real-Time Vocal Intelligence: HPS Fundamental Pitch (runs even below Gate so soft speech is always seen!)
+        let pitchProbeActive = !isGlobalMuted && curRmsDb > max(-48.0, noiseFloorEstimate + 3.2)
         var hpsPitchHz: Double = 0
-        if voicedActive {
+        if pitchProbeActive {
             let kMin = max(2, Int(ceil(72.0 / Double(binHz))))
             let kMax = min(halfN / 3 - 1, Int(floor(335.0 / Double(binHz))))
             var bestScore: Float = 0
@@ -2811,6 +2836,59 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
         let mudRawDb  = bandRawDb(110, 340)
         let presRawDb = bandRawDb(1800, 4800)
         let airRawDb  = bandRawDb(5500, 11000)
+
+        // Accumulate confirmed pitched human voice frames for Smart Distance & Loudness Assistant / Autopilot
+        let isHumanVoiced = !isScanning && voiceCheckPhase.isEmpty && sourceMode == .microphone && !isGlobalMuted && hpsPitchHz >= 72.0 && hpsPitchHz <= 335.0
+        if isHumanVoiced {
+            apVoicedLufs.append(momLufs)
+            apVoicedRms.append(curRmsDb)
+            apVoicedProximityDiff.append(warmRawDb - presRawDb)
+            if curPeakDb > apVoicedPeakMax { apVoicedPeakMax = curPeakDb }
+            if apVoicedLufs.count > 75 {
+                apVoicedLufs.removeFirst()
+                apVoicedRms.removeFirst()
+                apVoicedProximityDiff.removeFirst()
+            }
+        }
+
+        // Smooth Breath-Pause Autopilot Executor: applies queued Gain/DSP micro-steps during brief syllable/breath dips!
+        if let (queuedDsp, queuedMsg) = pendingAutopilotAutoApply {
+            let now = Date()
+            let inBreathDip = !isHumanVoiced || !nextGateOpen || curRmsDb < -33.0
+            if inBreathDip || now.timeIntervalSince(pendingAutopilotQueuedAt) > 1.25 {
+                pendingAutopilotAutoApply = nil
+                lastAutopilotAdjustTime = now
+                assistantAccentKind = 1
+                assistantStatusText = queuedMsg
+                if rodeConnected {
+                    applyRodeSettingsNow(queuedDsp, label: nil)
+                } else {
+                    rodeDsp = queuedDsp
+                }
+                scheduleSaveConfig()
+            }
+        }
+
+        guardTick += 1
+        // Only collect background street/room noise during true unvoiced pauses (hpsPitchHz == 0 guarantees soft speech is NEVER treated as noise!)
+        if hpsPitchHz == 0 && !nextGateOpen && curRmsDb < -35.0 && !isScanning && sourceMode == .microphone && !isGlobalMuted {
+            guardQuietSamples.append(curRmsDb); guardRumbleSamples.append(curRumbleDb)
+            if guardQuietSamples.count > 90 { guardQuietSamples.removeFirst() }
+            if guardRumbleSamples.count > 90 { guardRumbleSamples.removeFirst() }
+        }
+        if guardTick >= 30 {
+            guardTick = 0
+            let nextStatus: String
+            if noiseFloorEstimate > -41.0 || rumbleEstimate > -50.0 { nextStatus = tr("⚠ Шум/Стройка", "⚠ High Noise") }
+            else if noiseFloorEstimate > -48.0 { nextStatus = tr("Умеренный фон", "Moderate") }
+            else { nextStatus = tr("Тихо", "Quiet") }
+            if liveNoiseStatus != nextStatus { liveNoiseStatus = nextStatus }
+            if abs(noiseFloorEstimate - uiNoiseFloorDb) >= 0.5 { uiNoiseFloorDb = noiseFloorEstimate }
+            refreshRodeStreamFormatBadge()
+            evaluateSmartVoiceAssistant(now: Date())
+        }
+
+        liveRumbleDb = rumbleEstimate
 
         let normBand = { (db: Float, floor: Float, span: Float) -> Float in
             max(0, min(1, (db - floor) / span))
@@ -2841,6 +2919,7 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
         stream.voicePitchHistory = newPitchHist
 
         // 2D Sweet-Spot Coordinates & Smart Coaching
+        let voicedActive = !isGlobalMuted && (nextGateOpen || hpsPitchHz >= 72.0) && curRmsDb > -46.0
         let targetLufs = loudnessTarget.lufs
         let rawY = max(-1.0, min(1.0, (momLufs - targetLufs) / 14.0))
         if voicedActive {
@@ -2910,6 +2989,158 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
         }
         if guardTick % 4 == 0 {
             onMenuBarMeterTick?()
+        }
+    }
+
+    // MARK: - Live Smart Voice Assistant & Distance/Street Autopilot
+    private func evaluateSmartVoiceAssistant(now: Date) {
+        guard !isScanning && voiceCheckPhase.isEmpty && sourceMode == .microphone && !isGlobalMuted && pendingAutopilotAutoApply == nil else { return }
+
+        // 1. Evaluate Voiced Speech Loudness & Physical Mic Distance (only from confirmed human pitch frames!)
+        if apVoicedLufs.count >= 45 && now.timeIntervalSince(lastAutopilotAdjustTime) > 5.0 {
+            let sortedLufs = apVoicedLufs.sorted()
+            let medLufs = Double(sortedLufs[sortedLufs.count / 2])
+            let sortedRms = apVoicedRms.sorted()
+            let soft20Rms = Double(sortedRms[max(0, Int(Double(sortedRms.count) * 0.20))])
+            let proxDiff = Double(apVoicedProximityDiff.reduce(0, +)) / Double(apVoicedProximityDiff.count)
+
+            // Keep Gate ceiling safely below the user's real softest spoken syllables
+            safeSoftVoiceGateCeilingDb = max(-48.0, min(-32.0, (soft20Rms - 3.0).rounded()))
+
+            let gateChoppingSoftWords = rodeDsp.gateEnabled && rodeDsp.gateThresholdDb > (soft20Rms - 2.0)
+
+            if medLufs < -20.2 || gateChoppingSoftWords {
+                let isFarFromMic = proxDiff < 3.8
+                let deficit = max(1.5, min(5.0, -16.8 - medLufs))
+                let maxSafeStep = max(0.0, -4.5 - Double(apVoicedPeakMax))
+                let rawStep = min(2.0, min(maxSafeStep, max(1.0, ceil(deficit * 0.55))))
+                let nextGain = min(50.0, (rodeDsp.inputGainDb + rawStep).rounded())
+                let actualDelta = nextGain - rodeDsp.inputGainDb
+                let nextMakeUp = min(5.5, ((rodeDsp.compGainDb + (actualDelta < 1.0 ? 1.0 : 0.5)) * 2.0).rounded() / 2.0)
+
+                if actualDelta < 0.5 && (nextMakeUp - rodeDsp.compGainDb) < 0.4 && !gateChoppingSoftWords {
+                    pendingAssistantDsp = nil
+                    assistantActionLabel = ""
+                    assistantAccentKind = 2
+                    assistantStatusText = tr("🤖 Усиление уже на максимуме (50 dB) — просто подвиньте микрофон на 10–15 см ближе",
+                                             "🤖 Gain is already at 50 dB max — move mic 10–15 cm closer")
+                    return
+                }
+
+                var next = rodeDsp
+                next.inputGainDb = nextGain
+                next.compEnabled = true
+                next.compGainDb = nextMakeUp
+                next.gateThresholdDb = max(-52.0, min(-33.0, min(next.gateThresholdDb + actualDelta, (soft20Rms + actualDelta - 3.2).rounded())))
+                if isFarFromMic {
+                    next.bigBottomEnabled = true
+                    next.bigBottomDrivePct = min(52.0, next.bigBottomDrivePct + 6.0)
+                }
+
+                if liveAutopilotEnabled {
+                    let msg = isFarFromMic
+                        ? tr("🤖 Автопилот: вы дальше от мик. → плавно поднял Gain до \(Int(nextGain)) dB (+теплота)",
+                             "🤖 Autopilot: further from mic → raised Gain to \(Int(nextGain)) dB (+warmth)")
+                        : tr("🤖 Автопилот: вы говорите тише → плавно поднял Gain до \(Int(nextGain)) dB",
+                             "🤖 Autopilot: softer voice → raised Gain to \(Int(nextGain)) dB")
+                    pendingAutopilotAutoApply = (next, msg)
+                    pendingAutopilotQueuedAt = now
+                } else {
+                    pendingAssistantDsp = next
+                    pendingAssistantLabel = tr("Усиление поднято до \(Int(nextGain)) dB", "Gain raised to \(Int(nextGain)) dB")
+                    assistantAccentKind = 2
+                    assistantStatusText = isFarFromMic
+                        ? tr("🤖 Вы дальше от мик. (\(Int(medLufs)) dB) — повысить Gain до \(Int(nextGain)) dB?",
+                             "🤖 Further from mic (\(Int(medLufs)) dB) — raise Gain to \(Int(nextGain)) dB?")
+                        : tr("🤖 Вы говорите тихо (\(Int(medLufs)) dB) — повысить Gain до \(Int(nextGain)) dB?",
+                             "🤖 Speaking softly (\(Int(medLufs)) dB) — raise Gain to \(Int(nextGain)) dB?")
+                    assistantActionLabel = tr("⚡ Повысить до \(Int(nextGain)) dB", "⚡ Boost to \(Int(nextGain)) dB")
+                }
+                return
+            } else if medLufs > -13.0 || apVoicedPeakMax > -2.0 {
+                let nextGain = max(30.0, (rodeDsp.inputGainDb - 2.0).rounded())
+                let actualDelta = nextGain - rodeDsp.inputGainDb
+                let nextMakeUp = max(1.5, ((rodeDsp.compGainDb - 0.5) * 2.0).rounded() / 2.0)
+                if abs(actualDelta) >= 1.0 || abs(nextMakeUp - rodeDsp.compGainDb) >= 0.4 {
+                    var next = rodeDsp
+                    next.inputGainDb = nextGain
+                    next.compGainDb = nextMakeUp
+                    next.gateThresholdDb = max(-52.0, next.gateThresholdDb + actualDelta)
+                    if proxDiff > 11.0 {
+                        next.bigBottomDrivePct = max(22.0, next.bigBottomDrivePct - 6.0)
+                    }
+                    if liveAutopilotEnabled {
+                        let msg = tr("🤖 Автопилот: голос стал громче/ближе → мягко убавил Gain до \(Int(nextGain)) dB",
+                                     "🤖 Autopilot: louder/closer voice → eased Gain to \(Int(nextGain)) dB")
+                        pendingAutopilotAutoApply = (next, msg)
+                        pendingAutopilotQueuedAt = now
+                    } else {
+                        pendingAssistantDsp = next
+                        pendingAssistantLabel = tr("Усиление снижено до \(Int(nextGain)) dB", "Gain lowered to \(Int(nextGain)) dB")
+                        assistantAccentKind = 2
+                        assistantStatusText = tr("🤖 Слишком громко (\(Int(medLufs)) dB) — убавить Gain до \(Int(nextGain)) dB?",
+                                                 "🤖 Too loud (\(Int(medLufs)) dB) — lower Gain to \(Int(nextGain)) dB?")
+                        assistantActionLabel = tr("⚡ Убавить до \(Int(nextGain)) dB", "⚡ Lower to \(Int(nextGain)) dB")
+                    }
+                    return
+                }
+            } else {
+                pendingAssistantDsp = nil
+                assistantActionLabel = ""
+                if now.timeIntervalSince(lastAutopilotAdjustTime) > 8.0 {
+                    assistantAccentKind = 0
+                    assistantStatusText = liveAutopilotEnabled
+                        ? tr("🤖 Автопилот ВКЛ: голос в балансе (\(Int(medLufs)) dB), дистанция и улица под контролем",
+                             "🤖 Autopilot ON: voice balanced (\(Int(medLufs)) dB), distance & street guarded")
+                        : tr("✓ Голос в отличном балансе (\(Int(medLufs)) dB) — корректировка не нужна",
+                             "✓ Voice is well balanced (\(Int(medLufs)) dB)")
+                }
+            }
+        }
+
+        // 2. Evaluate Unvoiced Street / Background Noise Shifts during Pauses
+        if guardQuietSamples.count >= 60 && now.timeIntervalSince(lastAutoGuardApplyTime) > 6.0 {
+            let sortedQuiet = guardQuietSamples.sorted()
+            let p40Floor = Double(sortedQuiet[Int(Double(sortedQuiet.count) * 0.40)])
+            let p90Noise = Double(sortedQuiet[Int(Double(sortedQuiet.count) * 0.90)])
+            let meanRumble = Double(guardRumbleSamples.reduce(0, +)) / Double(guardRumbleSamples.count)
+            let targetGate = max(-50.0, min(safeSoftVoiceGateCeilingDb, max(p40Floor + 5.5, p90Noise + 1.5).rounded()))
+            let wantHpf150 = (meanRumble > -52.0 || p40Floor > -44.0)
+            let targetHpf = wantHpf150 ? 2 : 1
+
+            if abs(targetGate - rodeDsp.gateThresholdDb) >= 3.0 || targetHpf != rodeDsp.hpfMode {
+                var next = rodeDsp
+                next.gateEnabled = true
+                next.gateThresholdDb = targetGate
+                next.hpfMode = targetHpf
+
+                if liveAutopilotEnabled || autoAdaptiveGuard {
+                    lastAutoGuardApplyTime = now
+                    assistantAccentKind = 1
+                    assistantStatusText = wantHpf150
+                        ? tr("🤖 Автопилот: шум за окном вырос → включил фильтр 150 Hz и Gate \(Int(targetGate)) dB",
+                             "🤖 Autopilot: street noise rose → enabled 150Hz HPF & Gate \(Int(targetGate)) dB")
+                        : tr("🤖 Автопилот: за окном стихло → вернул глубокий бас (HPF 75 Hz, Gate \(Int(targetGate)) dB)",
+                             "🤖 Autopilot: outside quieted down → restored 75Hz HPF")
+                    if obsConnected { obsBridge.setRnnoiseEnabled(wantHpf150 && p40Floor > -43.0) }
+                    if rodeConnected {
+                        applyRodeSettingsNow(next, label: nil)
+                    } else {
+                        rodeDsp = next
+                    }
+                    scheduleSaveConfig()
+                } else if pendingAssistantDsp == nil {
+                    pendingAssistantDsp = next
+                    pendingAssistantLabel = wantHpf150 ? tr("Защита от улицы включена", "Street shield ON") : tr("Мягкий студийный режим", "Quiet studio mode")
+                    assistantAccentKind = 2
+                    assistantStatusText = wantHpf150
+                        ? tr("🤖 За окном усилился шум (\(Int(p40Floor)) dB) — включить защиту 150 Hz?",
+                             "🤖 Street noise increased — enable 150 Hz shield?")
+                        : tr("🤖 За окном стало тихо — вернуть мягкий студийный режим?",
+                             "🤖 Street is quiet — restore warm studio mode?")
+                    assistantActionLabel = wantHpf150 ? tr("🛡 Защитить", "🛡 Shield") : tr("✨ Смягчить", "✨ Relax")
+                }
+            }
         }
     }
 
@@ -3829,21 +4060,37 @@ struct AudioMetersView: View {
                       ? eng.tr("Нейросетевой шумодав OBS RNNoise — вырезает перфоратор даже ВО ВРЕМЯ речи", "OBS AI RNNoise — suppresses construction noise even while speaking")
                       : eng.tr("Запустите OBS Studio, чтобы управлять AI RNNoise прямо отсюда", "Start OBS Studio to toggle AI RNNoise"))
 
-                // Live Auto-Adaptive Noise Guard
-                Button(action: { eng.autoAdaptiveGuard.toggle(); eng.scheduleSaveConfig() }) {
+                if !eng.assistantActionLabel.isEmpty {
+                    Button(action: { eng.acceptAssistantSuggestion() }) {
+                        Text(eng.assistantActionLabel)
+                            .font(.system(size: 9.5, weight: .heavy))
+                            .lineLimit(1)
+                            .padding(.horizontal, 7).padding(.vertical, 3.5)
+                            .background(Color.green.opacity(0.26))
+                            .foregroundColor(.green)
+                            .cornerRadius(5)
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .help(eng.assistantStatusText)
+                }
+
+                // Live Voice Distance & Street Noise Autopilot
+                Button(action: { eng.toggleLiveAutopilot() }) {
                     HStack(spacing: 3.5) {
-                        Image(systemName: eng.autoAdaptiveGuard ? "shield.lefthalf.filled.badge.checkmark" : "shield")
-                        Text(eng.tr("Авто-гейт", "Auto-Gate")).lineLimit(1)
+                        Image(systemName: eng.liveAutopilotEnabled ? "sparkles.rectangle.stack.fill" : "lightbulb.fill")
+                        Text(eng.liveAutopilotEnabled ? eng.tr("Автопилот", "Autopilot") : eng.tr("Советник", "Advisor")).lineLimit(1)
                     }
                     .font(.system(size: 9.5, weight: .bold))
                     .padding(.horizontal, 7).padding(.vertical, 3.5)
-                    .background(eng.autoAdaptiveGuard ? Color.purple.opacity(0.32) : Color.white.opacity(0.06))
-                    .foregroundColor(eng.autoAdaptiveGuard ? Color(red: 0.82, green: 0.65, blue: 1.0) : .secondary)
-                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(eng.autoAdaptiveGuard ? Color.purple.opacity(0.7) : Color.clear, lineWidth: 1))
+                    .background(eng.liveAutopilotEnabled ? Color.purple.opacity(0.32) : Color.white.opacity(0.06))
+                    .foregroundColor(eng.liveAutopilotEnabled ? Color(red: 0.85, green: 0.68, blue: 1.0) : .orange)
+                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(eng.liveAutopilotEnabled ? Color.purple.opacity(0.75) : Color.orange.opacity(0.45), lineWidth: 1))
                     .cornerRadius(5)
                 }
                 .buttonStyle(.plain)
                 .fixedSize(horizontal: true, vertical: false)
+                .help(eng.assistantStatusText)
             }
             .padding(.horizontal, 9)
             .frame(height: 32)
@@ -4189,6 +4436,28 @@ struct SimplePreCallView: View {
                 .cornerRadius(6)
                 .fixedSize(horizontal: true, vertical: false)
 
+                // Live Autopilot vs 1-Click Advisor Toggle
+                Button(action: { eng.toggleLiveAutopilot() }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: eng.liveAutopilotEnabled ? "sparkles" : "lightbulb.fill")
+                        Text(eng.liveAutopilotEnabled ? eng.tr("Автопилот ВКЛ", "Autopilot ON") : eng.tr("Советник", "Advisor"))
+                            .lineLimit(1)
+                    }
+                    .font(.system(size: 10, weight: .bold))
+                    .padding(.horizontal, 8).padding(.vertical, 4.5)
+                    .background(eng.liveAutopilotEnabled ? Color.purple.opacity(0.28) : Color.orange.opacity(0.18))
+                    .foregroundColor(eng.liveAutopilotEnabled ? Color(red: 0.86, green: 0.72, blue: 1.0) : .orange)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(eng.liveAutopilotEnabled ? Color.purple.opacity(0.70) : Color.orange.opacity(0.55), lineWidth: 0.9)
+                    )
+                    .cornerRadius(6)
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .help(eng.tr("Автопилот ВКЛ — сам плавно подстраивает усиление под дистанцию до микрофона и шум за окном. Клик — переключить в режим «Советник в 1 клик».",
+                             "Autopilot ON auto-balances mic gain for distance & street noise. Click to switch to 1-Click Advisor mode."))
+
                 Spacer(minLength: 4)
 
                 // Hide to MacBook Notch Island
@@ -4253,8 +4522,10 @@ struct SimplePreCallView: View {
 
             Rectangle().fill(Color.white.opacity(0.08)).frame(height: 0.6)
 
-            // THE 2 BIG PRE-CALL BUTTONS (① Auto-Tune + ② Quick Headphone Check)
+            // SMART ASSISTANT + 2 BIG PRE-CALL BUTTONS
             VStack(spacing: 8) {
+                smartAssistantBannerView
+
                 HStack(spacing: 10) {
                     step1CardButton
                     step2CardButton
@@ -4296,6 +4567,40 @@ struct SimplePreCallView: View {
             .padding(.vertical, 10)
             .background(Color.black.opacity(0.30))
         }
+    }
+
+    private var smartAssistantBannerView: some View {
+        let accent: Color = eng.assistantAccentKind == 1 ? .green : (eng.assistantAccentKind == 2 ? .orange : Color(red: 0.84, green: 0.70, blue: 1.0))
+        return HStack(spacing: 8) {
+            Text(eng.assistantStatusText)
+                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                .foregroundColor(accent)
+                .lineLimit(1)
+                .minimumScaleFactor(0.82)
+
+            Spacer(minLength: 4)
+
+            if !eng.assistantActionLabel.isEmpty {
+                Button(action: { eng.acceptAssistantSuggestion() }) {
+                    Text(eng.assistantActionLabel)
+                        .font(.system(size: 10, weight: .heavy, design: .rounded))
+                        .lineLimit(1)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3.5)
+                        .background(Color.green.opacity(0.28))
+                        .foregroundColor(.green)
+                        .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.green.opacity(0.75), lineWidth: 0.9))
+                        .cornerRadius(5)
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 28)
+        .background(accent.opacity(0.09))
+        .overlay(RoundedRectangle(cornerRadius: 7).stroke(accent.opacity(0.30), lineWidth: 0.8))
+        .cornerRadius(7)
     }
 
     private var step1CardButton: some View {
@@ -5672,7 +5977,7 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     private func idealSize(for mode: MeterLayoutMode, drawer: Bool, simple: Bool) -> NSSize {
         if simple {
-            return NSSize(width: 780, height: 438)
+            return NSSize(width: 800, height: 470)
         }
         let baseH: CGFloat = mode == .bar ? 215 : 412
         let extra: CGFloat = drawer ? 178 : 0
@@ -5690,7 +5995,7 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
         let defaultFrame: NSRect
         if isShotSimple {
-            defaultFrame = NSRect(x: 100, y: 100, width: 780, height: 438)
+            defaultFrame = NSRect(x: 100, y: 100, width: 800, height: 470)
         } else if isShotBar {
             defaultFrame = NSRect(x: 100, y: 100, width: 1140, height: 225)
         } else if isShotQuad || isShotVoice {
@@ -5937,6 +6242,9 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let muteItem = NSMenuItem(title: eng.isGlobalMuted ? eng.tr("🎙 Включить микрофон (⌘⇧M)", "🎙 Unmute Mic (⌘⇧M)") : eng.tr("🔇 Выключить микрофон (⌘⇧M)", "🔇 Mute Mic (⌘⇧M)"), action: #selector(doMute), keyEquivalent: "")
         muteItem.target = self; menu.addItem(muteItem)
 
+        let apItem = NSMenuItem(title: eng.tr("🤖 Живой Автопилот (Дистанция + Улица)", "🤖 Live Autopilot (Distance + Street)"), action: #selector(doAutopilot), keyEquivalent: "")
+        apItem.target = self; apItem.state = eng.liveAutopilotEnabled ? .on : .off; menu.addItem(apItem)
+
         let rnItem = NSMenuItem(title: eng.tr("🚧 OBS AI RNNoise (Перфоратор)", "🚧 OBS AI RNNoise"), action: #selector(doRnnoise), keyEquivalent: "")
         rnItem.target = self; rnItem.state = eng.obsRnnoiseEnabled ? .on : .off; menu.addItem(rnItem)
 
@@ -6027,6 +6335,7 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     @objc func showWin()       { hiddenToNotchOnly = false; window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
     @objc func toggleNotch()   { eng.toggleNotchHud() }
     @objc func doMute()        { eng.toggleGlobalMute() }
+    @objc func doAutopilot()   { eng.toggleLiveAutopilot() }
     @objc func doRnnoise()     { eng.toggleObsRnnoise() }
     @objc func runPreCallSetup() { showWin(); eng.startSmartPreCallSetup() }
     @objc func runNoiseScan()  { showWin(); eng.startNoiseAutoScan(fullWithVoice: false) }
