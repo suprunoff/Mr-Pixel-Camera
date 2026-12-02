@@ -155,6 +155,77 @@ final class CoreAudioHelper {
         return devId
     }
 
+    @discardableResult
+    static func setDefaultInputDevice(deviceId: AudioDeviceID) -> Bool {
+        var dev = deviceId
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        return AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, size, &dev) == noErr
+    }
+
+    static func defaultOutputDeviceID() -> AudioDeviceID {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var devId: AudioDeviceID = 0
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &devId)
+        return devId
+    }
+
+    static func isBluetoothDevice(deviceId: AudioDeviceID) -> Bool {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var transport: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(deviceId, &addr, 0, nil, &size, &transport) == noErr else { return false }
+        return transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
+    }
+
+    static func protectRodeFromBluetoothMicHijack() -> String? {
+        let defIn = defaultInputDeviceID()
+        guard defIn != 0, isBluetoothDevice(deviceId: defIn), let rodeId = findRodeNT1DeviceID() else { return nil }
+        let btName = stringProperty(kAudioDevicePropertyDeviceNameCFString, deviceId: defIn) ?? "Bluetooth"
+        if setDefaultInputDevice(deviceId: rodeId) {
+            return btName
+        }
+        return nil
+    }
+
+    static func unmuteDefaultOutputIfNeeded() -> String? {
+        let outId = defaultOutputDeviceID()
+        guard outId != 0 else { return nil }
+        var muteAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectHasProperty(outId, &muteAddr) {
+            var muted: UInt32 = 0
+            var sz = UInt32(MemoryLayout<UInt32>.size)
+            if AudioObjectGetPropertyData(outId, &muteAddr, 0, nil, &sz, &muted) == noErr, muted == 1 {
+                var settable: DarwinBoolean = false
+                AudioObjectIsPropertySettable(outId, &muteAddr, &settable)
+                if settable.boolValue {
+                    var unmute: UInt32 = 0
+                    if AudioObjectSetPropertyData(outId, &muteAddr, 0, nil, sz, &unmute) == noErr {
+                        return stringProperty(kAudioDevicePropertyDeviceNameCFString, deviceId: outId) ?? "Output"
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
     static func findRodeNT1DeviceID() -> AudioDeviceID? {
         let list = listInputDevices()
         return list.first(where: { $0.name.localizedCaseInsensitiveContains("NT1") })?.id
@@ -1755,6 +1826,12 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
 
     func startAfterWindowReady() {
         setupAudioHotplugObservers()
+        if let hijackedBt = CoreAudioHelper.protectRodeFromBluetoothMicHijack() {
+            AudioLogger.shared.log("BT-GUARD", "Restored macOS Default Input to RØDE NT1 (blocked '\(hijackedBt)' HFP hijack)")
+        }
+        if let unmutedOut = CoreAudioHelper.unmuteDefaultOutputIfNeeded() {
+            AudioLogger.shared.log("OUT-GUARD", "Unmuted macOS Default Output '\(unmutedOut)'")
+        }
         obsBridge.start()
         requestMicAndStart()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
@@ -1789,6 +1866,13 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
                 guard let self = self else { return }
                 let oldUID = self.selectedDeviceUID
                 let oldCount = self.devices.count
+                if let hijackedBt = CoreAudioHelper.protectRodeFromBluetoothMicHijack() {
+                    AudioLogger.shared.log("BT-GUARD", "Restored macOS Default Input to RØDE NT1 (blocked '\(hijackedBt)' HFP mic hijack)")
+                    self.showToast(self.tr("🎧 Наушники в A2DP (микрофон: RØDE NT1)", "🎧 Headphones kept in A2DP (Mic: RØDE NT1)"))
+                }
+                if let unmutedOut = CoreAudioHelper.unmuteDefaultOutputIfNeeded() {
+                    AudioLogger.shared.log("OUT-GUARD", "Unmuted Default Output '\(unmutedOut)'")
+                }
                 self.refreshDevices(autoSwitchIfRodeAppears: true)
                 AudioLogger.shared.log("HOTPLUG", "Devices updated (\(oldCount) -> \(self.devices.count)), active='\(self.activeDeviceName)'")
                 if self.sourceMode == .microphone && (self.selectedDeviceUID != oldUID || !self.isRunning) {
