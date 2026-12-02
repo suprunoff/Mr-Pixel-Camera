@@ -1564,6 +1564,7 @@ final class AudioAnalyzerEngine: NSObject, ObservableObject, AVAudioPlayerDelega
     @Published var scanPhase: String = "" // "quiet", "speak", "waitClap", "captureTail"
     @Published var scanReport: AcousticScanReport? = nil
     @Published var showScanPopover: Bool = false
+    @Published var showTargetsGuidePopover: Bool = false
 
     var onAlwaysOnTopChanged: ((Bool) -> Void)?
     var onOpacityChanged: ((Double) -> Void)?
@@ -3255,6 +3256,7 @@ struct AudioMetersView: View {
                     HStack(spacing: 3) {
                         Image(systemName: eng.isScanning && eng.scanMode == "noise5s" ? "waveform.circle.fill" : "bolt.fill")
                         Text(eng.isScanning && eng.scanMode == "noise5s" ? eng.tr("Тихо \(eng.scanCountdown)с", "Quiet \(eng.scanCountdown)s") : eng.tr("Шум 5с", "Noise 5s"))
+                            .lineLimit(1)
                     }
                     .font(.system(size: 10, weight: .bold))
                     .padding(.horizontal, 7).padding(.vertical, 4)
@@ -3263,6 +3265,7 @@ struct AudioMetersView: View {
                     .cornerRadius(5)
                 }
                 .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
                 .help(eng.tr("Замерить шум комнаты/стройки за 5с и настроить RØDE + RNNoise", "5s Room/Construction noise auto-setup"))
 
                 // 10s Voice + Noise Calibration
@@ -3271,8 +3274,9 @@ struct AudioMetersView: View {
                         Image(systemName: eng.isScanning && eng.scanMode == "full10s" ? "waveform.circle.fill" : "target")
                         if eng.isScanning && eng.scanMode == "full10s" {
                             Text(eng.scanPhase == "quiet" ? eng.tr("Тихо \(eng.scanCountdown)с", "Quiet \(eng.scanCountdown)s") : eng.tr("Речь \(eng.scanCountdown)с", "Speak \(eng.scanCountdown)s"))
+                                .lineLimit(1)
                         } else {
-                            Text(eng.tr("Голос 10с", "Voice 10s"))
+                            Text(eng.tr("Голос 10с", "Voice 10s")).lineLimit(1)
                         }
                     }
                     .font(.system(size: 10, weight: .bold))
@@ -3282,6 +3286,7 @@ struct AudioMetersView: View {
                     .cornerRadius(5)
                 }
                 .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
                 .popover(isPresented: $eng.showScanPopover, arrowEdge: .bottom) { scanResultPopoverView }
 
                 // Clap RT60 Room Echo Test!
@@ -3290,8 +3295,9 @@ struct AudioMetersView: View {
                         Image(systemName: "hands.clap.fill")
                         if eng.isScanning && eng.scanMode == "clapEcho" {
                             Text(eng.scanPhase == "captureTail" ? eng.tr("Анализ...", "Analyzing...") : eng.tr("Хлопок! \(eng.scanCountdown)с", "Clap! \(eng.scanCountdown)s"))
+                                .lineLimit(1)
                         } else {
-                            Text(eng.tr("Эхо", "Echo"))
+                            Text(eng.tr("Эхо", "Echo")).lineLimit(1)
                         }
                     }
                     .font(.system(size: 10, weight: .bold))
@@ -3301,6 +3307,7 @@ struct AudioMetersView: View {
                     .cornerRadius(5)
                 }
                 .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
                 .help(eng.tr("Хлопок в ладоши → замер времени эха комнаты (RT60) и автонастройка релиза/компрессора", "Clap RT60 room echo measurement"))
 
                 // Instant 5s Voice Check (Record 5s -> Instant Headphone Playback!)
@@ -3308,11 +3315,11 @@ struct AudioMetersView: View {
                     HStack(spacing: 3) {
                         Image(systemName: eng.voiceCheckPhase == "recording" ? "record.circle" : (eng.voiceCheckPhase == "playing" ? "speaker.wave.2.fill" : "headphones"))
                         if eng.voiceCheckPhase == "recording" {
-                            Text(eng.tr("Запись \(eng.voiceCheckCountdown)с", "Rec \(eng.voiceCheckCountdown)s"))
+                            Text(eng.tr("Запись \(eng.voiceCheckCountdown)с", "Rec \(eng.voiceCheckCountdown)s")).lineLimit(1)
                         } else if eng.voiceCheckPhase == "playing" {
-                            Text(eng.tr("Слушаем \(eng.voiceCheckCountdown)с", "Play \(eng.voiceCheckCountdown)s"))
+                            Text(eng.tr("Слушаем \(eng.voiceCheckCountdown)с", "Play \(eng.voiceCheckCountdown)s")).lineLimit(1)
                         } else {
-                            Text(eng.tr("Тест 5с", "Check 5s"))
+                            Text(eng.tr("Тест 5с", "Check 5s")).lineLimit(1)
                         }
                     }
                     .font(.system(size: 10, weight: .bold))
@@ -3322,6 +3329,7 @@ struct AudioMetersView: View {
                     .cornerRadius(5)
                 }
                 .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
                 .help(eng.tr("Запишет 5 секунд твоего голоса и сразу проиграет в наушники для проверки пресета", "Record 5s voice check and instantly play back in headphones"))
 
                 // 10s WAV + Freeze
@@ -3348,7 +3356,7 @@ struct AudioMetersView: View {
                     Button(action: { eng.toggleNotchHud() }) {
                         HStack(spacing: 3) {
                             Image(systemName: "menubar.dock.rectangle")
-                            Text(eng.tr("Чёлка", "Notch"))
+                            Text(eng.tr("Чёлка", "Notch")).lineLimit(1)
                         }
                         .font(.system(size: 9.5, weight: .bold))
                         .padding(.horizontal, 6.5).padding(.vertical, 4)
@@ -3357,6 +3365,7 @@ struct AudioMetersView: View {
                         .cornerRadius(5)
                     }
                     .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
                     .help(eng.tr("Dynamic Island вокруг чёлки MacBook (невидим при демонстрации экрана; клик слева = Mute, справа = окно)", "Dynamic Island voice wave around MacBook Notch"))
 
                     if eng.notchHudEnabled {
@@ -3372,27 +3381,47 @@ struct AudioMetersView: View {
                         .help(eng.tr("Скрыть большое окно — оставить только живую волну в чёлке MacBook (клик по чёлке вернёт окно)", "Hide main window and keep only Notch Dynamic Island active"))
                     }
                 }
+                .fixedSize(horizontal: true, vertical: false)
+
+                // Voice Targets & dB Reference Guide Popover ("Ориентиры")
+                Button(action: { eng.showTargetsGuidePopover.toggle() }) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "questionmark.circle.fill")
+                        Text(eng.tr("Нормы", "Guide")).lineLimit(1)
+                    }
+                    .font(.system(size: 9.5, weight: .bold))
+                    .padding(.horizontal, 6.5).padding(.vertical, 4)
+                    .background(eng.showTargetsGuidePopover ? eng.theme.primary.opacity(0.26) : Color.white.opacity(0.08))
+                    .foregroundColor(eng.showTargetsGuidePopover ? eng.theme.primary : .secondary)
+                    .cornerRadius(5)
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .help(eng.tr("Шпаргалка нормальных значений dB / LUFS / Gate / Pitch", "Reference guide for healthy voice dB / LUFS / Gate / Pitch levels"))
+                .popover(isPresented: $eng.showTargetsGuidePopover, arrowEdge: .bottom) { targetsGuidePopoverView }
 
                 // Global Hardware Mute Button (⌘⇧M)
                 Button(action: { eng.toggleGlobalMute() }) {
                     HStack(spacing: 3.5) {
                         Image(systemName: eng.isGlobalMuted ? "mic.slash.fill" : "mic.fill")
-                        Text(eng.isGlobalMuted ? "MUTED" : "⌘⇧M")
+                        Text(eng.isGlobalMuted ? "MUTED" : "⌘⇧M").lineLimit(1)
                     }
                     .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
-                    .padding(.horizontal, 7).padding(.vertical, 4)
+                    .frame(minWidth: 50)
+                    .padding(.horizontal, 6).padding(.vertical, 4)
                     .background(eng.isGlobalMuted ? Color.red : Color.white.opacity(0.08))
                     .foregroundColor(eng.isGlobalMuted ? .white : .secondary)
                     .cornerRadius(5)
                 }
                 .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
                 .help(eng.tr("Аппаратный Mute микрофона RØDE + OBS из любого приложения (⌘⇧M)", "Global Hardware Mute RØDE + OBS (⌘⇧M)"))
 
                 // RØDE Hardware DSP Drawer Toggle
                 Button(action: { eng.toggleRodeDrawer() }) {
                     HStack(spacing: 4) {
                         Circle().fill(eng.rodeConnected ? Color.green : Color.gray).frame(width: 6, height: 6)
-                        Text("RØDE DSP")
+                        Text("RØDE DSP").lineLimit(1)
                     }
                     .font(.system(size: 10, weight: .bold))
                     .padding(.horizontal, 7.5).padding(.vertical, 4)
@@ -3401,6 +3430,7 @@ struct AudioMetersView: View {
                     .cornerRadius(5)
                 }
                 .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
 
                 // Pro Settings Menu
                 Menu {
@@ -3454,8 +3484,10 @@ struct AudioMetersView: View {
                         .foregroundColor(.white).cornerRadius(5)
                 }
                 .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
             }
-            .padding(.horizontal, 9).padding(.vertical, 6.5)
+            .padding(.horizontal, 9)
+            .frame(height: 36)
             .background(Color.black.opacity(0.36))
 
             hairlineH
@@ -3467,9 +3499,11 @@ struct AudioMetersView: View {
                     Text(String(format: "%@ %.0fdB", eng.liveNoiseStatus, eng.uiNoiseFloorDb))
                         .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                         .foregroundColor(eng.uiNoiseFloorDb > -41 ? .orange : .secondary)
+                        .lineLimit(1)
                 }
                 .padding(.horizontal, 7).padding(.vertical, 3.5)
                 .background(Color.white.opacity(0.05)).cornerRadius(5)
+                .fixedSize(horizontal: true, vertical: false)
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
@@ -3523,7 +3557,12 @@ struct AudioMetersView: View {
                 }
 
                 if !eng.toastMessage.isEmpty {
-                    Text(eng.toastMessage).font(.system(size: 9.5, weight: .bold)).foregroundColor(.green).lineLimit(1)
+                    Text(eng.toastMessage)
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundColor(.green)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(-1)
                 }
 
                 if eng.previousRodeDsp != nil {
@@ -3531,23 +3570,25 @@ struct AudioMetersView: View {
                         Image(systemName: "arrow.uturn.backward").font(.system(size: 10, weight: .bold))
                             .padding(.horizontal, 6).padding(.vertical, 3.5)
                             .background(Color.white.opacity(0.08)).foregroundColor(.orange).cornerRadius(5)
-                    }.buttonStyle(.plain).help(eng.tr("Откатить последнее изменение RØDE", "Undo last RØDE DSP change"))
+                    }.buttonStyle(.plain).fixedSize().help(eng.tr("Откатить последнее изменение RØDE", "Undo last RØDE DSP change"))
                 }
 
                 // OBS AI RNNoise Turbo Button ("Перфоратор" Killer!)
                 Button(action: { eng.toggleObsRnnoise() }) {
                     HStack(spacing: 3.5) {
                         Image(systemName: "waveform.and.magnifyingglass")
-                        Text(eng.obsRnnoiseEnabled ? "RNNoise ON" : "RNNoise")
+                        Text(eng.obsRnnoiseEnabled ? "RNNoise ON" : "RNNoise").lineLimit(1)
                     }
                     .font(.system(size: 9.5, weight: .bold))
-                    .padding(.horizontal, 7).padding(.vertical, 3.5)
+                    .frame(minWidth: 74)
+                    .padding(.horizontal, 6).padding(.vertical, 3.5)
                     .background(eng.obsRnnoiseEnabled ? Color.orange.opacity(0.30) : Color.white.opacity(0.06))
                     .foregroundColor(eng.obsRnnoiseEnabled ? .orange : (eng.obsConnected ? .secondary : .secondary.opacity(0.45)))
                     .overlay(RoundedRectangle(cornerRadius: 5).stroke(eng.obsRnnoiseEnabled ? Color.orange.opacity(0.8) : Color.clear, lineWidth: 1))
                     .cornerRadius(5)
                 }
                 .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
                 .help(eng.obsConnected
                       ? eng.tr("Нейросетевой шумодав OBS RNNoise — вырезает перфоратор даже ВО ВРЕМЯ речи", "OBS AI RNNoise — suppresses construction noise even while speaking")
                       : eng.tr("Запустите OBS Studio, чтобы управлять AI RNNoise прямо отсюда", "Start OBS Studio to toggle AI RNNoise"))
@@ -3556,7 +3597,7 @@ struct AudioMetersView: View {
                 Button(action: { eng.autoAdaptiveGuard.toggle(); eng.scheduleSaveConfig() }) {
                     HStack(spacing: 3.5) {
                         Image(systemName: eng.autoAdaptiveGuard ? "shield.lefthalf.filled.badge.checkmark" : "shield")
-                        Text(eng.tr("Авто-гейт", "Auto-Gate"))
+                        Text(eng.tr("Авто-гейт", "Auto-Gate")).lineLimit(1)
                     }
                     .font(.system(size: 9.5, weight: .bold))
                     .padding(.horizontal, 7).padding(.vertical, 3.5)
@@ -3566,8 +3607,10 @@ struct AudioMetersView: View {
                     .cornerRadius(5)
                 }
                 .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
             }
-            .padding(.horizontal, 9).padding(.vertical, 5)
+            .padding(.horizontal, 9)
+            .frame(height: 32)
             .background(Color.black.opacity(0.24))
 
             hairlineH
@@ -3654,6 +3697,71 @@ struct AudioMetersView: View {
             .background(active ? eng.theme.primary.opacity(0.24) : Color.white.opacity(0.05))
             .foregroundColor(active ? eng.theme.primary : .secondary).cornerRadius(4.5)
         }.buttonStyle(.plain).fixedSize()
+    }
+
+    @ViewBuilder
+    private var targetsGuidePopoverView: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Image(systemName: "waveform.badge.magnifyingglass").foregroundColor(eng.theme.primary)
+                Text(eng.tr("Нормальные ориентиры голоса (шпаргалка)", "Healthy Voice Level Reference Guide"))
+                    .font(.system(size: 12.5, weight: .heavy, design: .rounded))
+                Spacer()
+            }
+            Text(eng.tr("В цифровом звуке потолок перегруза — это 0 dB, поэтому все рабочие уровни со знаком минус (ближе к 0 = громче).",
+                        "In digital audio 0 dB is the clipping ceiling, so all healthy levels are negative (closer to 0 = louder)."))
+                .font(.system(size: 10)).foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Divider()
+            guideRow(
+                badge: "-18 … -14 dB",
+                badgeCol: .green,
+                title: eng.tr("В чёлке / Громкость речи (LUFS)", "Notch / Speech Loudness (LUFS)"),
+                desc: eng.tr("• -16 dB — эталон плотного подкаста / радио (горит зелёным)\n• -24 … -19 dB — спокойный естественный голос на созвоне (напр. -22 dB — чистый уровень без перегруза; хочешь плотнее — добавь +3…4 dB Gain)",
+                             "• -16 dB — podcast/broadcast sweet spot (turns green)\n• -24 … -19 dB — natural conversational call level")
+            )
+            guideRow(
+                badge: "-12 … -3 dB",
+                badgeCol: .cyan,
+                title: eng.tr("Пики громкости (PEAK)", "True Peaks (PEAK)"),
+                desc: eng.tr("Безопасный запас. Если видишь CLIP (> -1 dB) — убавь Gain на 3–4 dB.",
+                             "Safe headroom. If CLIP lights up (> -1 dB), lower Gain by 3–4 dB.")
+            )
+            guideRow(
+                badge: "-55 … -46 dB",
+                badgeCol: .purple,
+                title: eng.tr("Шум комнаты (FLOOR) и Порог GATE", "Room Floor & Noise Gate"),
+                desc: eng.tr("Тихая комната: ниже -48 dB. Порог Gate ставь на 6–8 dB выше фона: в паузе CLOSED, на первой букве речи — OPEN.",
+                             "Quiet room: below -48 dB. Set Gate Threshold 6–8 dB above floor (CLOSED in silence, OPEN when speaking).")
+            )
+            guideRow(
+                badge: "85–165 Hz",
+                badgeCol: .orange,
+                title: eng.tr("Режим ГОЛОС: Сфера и Интонация", "VOICE Mode: Orb & Pitch"),
+                desc: eng.tr("Зелёный прицел = баланс громкости и тембра. Бархат 50–80%, Чёткость 65–90%. Живая речь плавно гуляет по высоте в зелёной зоне 85–165 Hz.",
+                             "Green bullseye = balanced tone & loudness. Warmth 50–80%, Clarity 65–90%, Pitch glides smoothly in 85–165 Hz.")
+            )
+        }
+        .padding(13)
+        .frame(width: 390)
+    }
+
+    private func guideRow(badge: String, badgeCol: Color, title: String, desc: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text(badge)
+                    .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(badgeCol.opacity(0.18))
+                    .foregroundColor(badgeCol)
+                    .cornerRadius(4)
+                Text(title).font(.system(size: 10.5, weight: .bold))
+            }
+            Text(desc)
+                .font(.system(size: 9.5))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     @ViewBuilder
@@ -4096,24 +4204,29 @@ struct LiquidVoiceOrbCanvas: View {
             HStack {
                 Text(eng.tr("ЖИВАЯ СФЕРА ГОЛОСА • RØDE APHEX", "LIQUID VOICE ORB • RØDE APHEX"))
                     .font(.system(size: 8, weight: .bold, design: .monospaced)).foregroundColor(.white.opacity(0.45))
+                    .lineLimit(1)
                 Spacer()
                 HStack(spacing: 6) {
                     if eng.rodeDsp.gateEnabled && eng.sourceMode == .microphone {
                         Text(eng.isGateOpen && !eng.isGlobalMuted ? "● GATE OPEN" : "○ GATE CLOSED")
                             .font(.system(size: 8, weight: .heavy, design: .monospaced))
                             .foregroundColor(eng.isGateOpen && !eng.isGlobalMuted ? .green : .orange)
+                            .lineLimit(1)
+                            .frame(minWidth: 74, alignment: .trailing)
                     }
                     Text(String(format: "%.1f LUFS", stream.shortTermLufs))
                         .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
                         .foregroundColor(abs(stream.shortTermLufs - eng.loudnessTarget.lufs) <= 3.0 ? .green : eng.theme.primary)
+                        .lineLimit(1)
                 }
+                .fixedSize(horizontal: true, vertical: false)
             }
             .padding(.horizontal, 10).padding(.top, 5).allowsHitTesting(false)
         }
         .overlay(alignment: .bottom) {
-            HStack(spacing: 14) {
+            HStack(spacing: 10) {
                 orbStatPill(eng.tr("БАРХАТ / ГРУДЬ", "WARMTH"), pct: Int((stream.voiceWarmth * 100).rounded()), color: Color(red: 1.0, green: 0.65, blue: 0.22))
-                orbStatPill(eng.tr("ЧЁТКОСТЬ РЕЧИ", "CLARITY"), pct: Int((stream.voiceClarity * 100).rounded()), color: Color(red: 0.25, green: 0.92, blue: 0.98))
+                orbStatPill(eng.tr("ЧЁТКОСТЬ", "CLARITY"), pct: Int((stream.voiceClarity * 100).rounded()), color: Color(red: 0.25, green: 0.92, blue: 0.98))
                 orbStatPill(eng.tr("ВОЗДУХ", "AIR"), pct: Int((stream.voiceAirSib * 100).rounded()), color: Color(red: 0.76, green: 0.48, blue: 1.0))
             }
             .padding(.bottom, 7).allowsHitTesting(false)
@@ -4123,12 +4236,13 @@ struct LiquidVoiceOrbCanvas: View {
     private func orbStatPill(_ title: String, pct: Int, color: Color) -> some View {
         HStack(spacing: 4) {
             Circle().fill(color).frame(width: 5, height: 5)
-            Text(title).font(.system(size: 7.5, weight: .bold, design: .monospaced)).foregroundColor(.white.opacity(0.5))
-            Text("\(pct)%").font(.system(size: 8.5, weight: .heavy, design: .monospaced)).foregroundColor(color)
+            Text(title).font(.system(size: 7.5, weight: .bold, design: .monospaced)).foregroundColor(.white.opacity(0.5)).lineLimit(1)
+            Text("\(pct)%").font(.system(size: 8.5, weight: .heavy, design: .monospaced)).foregroundColor(color).lineLimit(1).frame(minWidth: 26, alignment: .trailing)
         }
         .padding(.horizontal, 7).padding(.vertical, 3)
         .background(Color.black.opacity(0.42))
         .cornerRadius(4)
+        .fixedSize(horizontal: true, vertical: false)
     }
 }
 
@@ -4304,10 +4418,10 @@ struct NotchVoiceIslandView: View {
                 let clip = stream.isClipping
 
                 // LEFT WING: Mini Liquid Voice Orb + LUFS / Mute Status
-                let orbX = earPad + 13
-                let orbR: CGFloat = muted ? 5.5 : (5.5 + CGFloat(stream.voiceClarity) * 2.5)
+                let orbX = earPad + 12
+                let orbR: CGFloat = muted ? 5.2 : (5.2 + CGFloat(stream.voiceClarity) * 2.2)
                 let orbCol: Color = muted ? .red : (clip ? .orange : (eng.isGateOpen ? Color(red: 0.24, green: 0.94, blue: 0.85) : Color.white.opacity(0.30)))
-                ctx.fill(Path(ellipseIn: CGRect(x: orbX - orbR * 1.6, y: midY - orbR * 1.6, width: orbR * 3.2, height: orbR * 3.2)), with: .color(orbCol.opacity(0.24)))
+                ctx.fill(Path(ellipseIn: CGRect(x: orbX - orbR * 1.5, y: midY - orbR * 1.5, width: orbR * 3.0, height: orbR * 3.0)), with: .color(orbCol.opacity(0.22)))
                 ctx.fill(Path(ellipseIn: CGRect(x: orbX - orbR, y: midY - orbR, width: orbR * 2, height: orbR * 2)), with: .color(orbCol))
 
                 let statusStr: String
@@ -4319,15 +4433,15 @@ struct NotchVoiceIslandView: View {
                     statusStr = "CLIP"
                     statusCol = .orange
                 } else if eng.isGateOpen && stream.shortTermLufs > -48 {
-                    statusStr = String(format: "%.0fdB", stream.shortTermLufs)
-                    statusCol = abs(stream.shortTermLufs - eng.loudnessTarget.lufs) <= 3.5 ? Color(red: 0.35, green: 0.96, blue: 0.65) : .white.opacity(0.88)
+                    statusStr = String(format: "%.0f dB", stream.shortTermLufs)
+                    statusCol = abs(stream.shortTermLufs - eng.loudnessTarget.lufs) <= 3.5 ? Color(red: 0.35, green: 0.96, blue: 0.65) : .white.opacity(0.92)
                 } else {
                     statusStr = "RØDE"
                     statusCol = .white.opacity(0.45)
                 }
                 ctx.draw(
                     Text(statusStr).font(.system(size: 9.5, weight: .heavy, design: .monospaced)).foregroundColor(statusCol),
-                    at: CGPoint(x: earPad + 47, y: midY)
+                    at: CGPoint(x: earPad + 54, y: midY)
                 )
 
                 // RIGHT WING: 8 Silky Symmetric Vocal Frequency Bars
@@ -4379,16 +4493,19 @@ struct RodeDSPDrawerView: View {
                          : eng.tr("RØDE NT1 5th Gen не подключён (проверьте USB)", "RØDE NT1 5th Gen not connected"))
                         .font(.system(size: 10.5, weight: .bold))
                         .foregroundColor(eng.rodeConnected ? .primary : .orange)
+                        .lineLimit(1)
                 }
 
                 if eng.rodeConnected {
                     Text(eng.rodeStreamFormatLabel)
                         .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
+                        .lineLimit(1)
                         .padding(.horizontal, 5.5).padding(.vertical, 2)
                         .background((eng.rodeIsFloat32 ? Color.cyan : Color.green).opacity(0.16))
                         .foregroundColor(eng.rodeIsFloat32 ? .cyan : .green)
                         .overlay(RoundedRectangle(cornerRadius: 4).stroke((eng.rodeIsFloat32 ? Color.cyan : Color.green).opacity(0.5), lineWidth: 0.8))
                         .cornerRadius(4)
+                        .fixedSize(horizontal: true, vertical: false)
                         .help(eng.rodeIsFloat32
                               ? eng.tr("Режим 32-bit Float (Dual-ADC без клиппинга; для активной работы встроенного APHEX DSP в созвонах рекомендуется 24-bit)", "32-bit Float Dual-ADC mode")
                               : eng.tr("Режим 24-bit PCM • Полная аппаратная обработка APHEX DSP и аналоговый Gain на борту микрофона", "24-bit PCM • Full onboard APHEX DSP active"))
@@ -4447,15 +4564,18 @@ struct RodeDSPDrawerView: View {
                 }.buttonStyle(.bordered).controlSize(.mini)
 
                 Button(action: { NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/RODE Central.app")) }) {
-                    Text("RØDE Central ↗").font(.system(size: 9.5, weight: .semibold))
+                    Text("RØDE Central ↗").font(.system(size: 9.5, weight: .semibold)).lineLimit(1)
                 }.buttonStyle(.bordered).controlSize(.mini)
             }
             .padding(.horizontal, 10).padding(.top, 7)
+            .frame(height: 28)
 
             // Mic / Vocal Tone Presets Strip
             HStack(spacing: 6) {
                 Text(eng.tr("МИК ПРЕСЕТЫ:", "MIC PRESETS:"))
                     .font(.system(size: 8.5, weight: .heavy, design: .monospaced)).foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
@@ -4529,7 +4649,7 @@ struct RodeDSPDrawerView: View {
                 }
 
                 // 2. Noise Gate (with Live OPEN / CLOSED Hardware Status LED!)
-                dspCard(title: "NOISE GATE",
+                dspCard(title: "GATE",
                         statusBadge: eng.rodeDsp.gateEnabled ? (eng.isGateOpen ? ("OPEN", .green) : (eng.gateNearBreakthrough ? ("NEAR", .orange) : ("CLOSED", .gray))) : nil,
                         enabled: Binding(get: { eng.rodeDsp.gateEnabled }, set: { v in eng.updateRodeParam { $0.gateEnabled = v } })) {
                     dspSlider(label: "Thresh", valStr: String(format: "%.0f dB", eng.rodeDsp.gateThresholdDb),
@@ -4544,15 +4664,16 @@ struct RodeDSPDrawerView: View {
                               value: Binding(get: { eng.rodeDsp.compThresholdDb }, set: { v in eng.updateRodeParam { $0.compThresholdDb = v.rounded() } }), range: -50...(-5))
                     VStack(spacing: 1.5) {
                         HStack(spacing: 3) {
-                            Text("Ratio").font(.system(size: 9)).foregroundColor(.secondary)
-                            Text(String(format: "%.1f:1", eng.rodeDsp.compRatio)).font(.system(size: 9, weight: .bold, design: .monospaced))
+                            Text("Ratio").font(.system(size: 9)).foregroundColor(.secondary).lineLimit(1)
+                            Text(String(format: "%.1f:1", eng.rodeDsp.compRatio)).font(.system(size: 9, weight: .bold, design: .monospaced)).lineLimit(1)
                             Spacer()
                             Button("−") { eng.updateRodeParam { $0.compGainDb = max(0, (($0.compGainDb - 0.5) * 2).rounded() / 2) } }
                                 .buttonStyle(.plain).font(.system(size: 9, weight: .bold)).padding(.horizontal, 3).background(Color.white.opacity(0.08)).cornerRadius(3)
-                            Text(String(format: "+%.1f", eng.rodeDsp.compGainDb)).font(.system(size: 8.5, weight: .bold, design: .monospaced)).foregroundColor(eng.theme.primary)
+                            Text(String(format: "+%.1f", eng.rodeDsp.compGainDb)).font(.system(size: 8.5, weight: .bold, design: .monospaced)).foregroundColor(eng.theme.primary).lineLimit(1)
                             Button("+") { eng.updateRodeParam { $0.compGainDb = min(9, (($0.compGainDb + 0.5) * 2).rounded() / 2) } }
                                 .buttonStyle(.plain).font(.system(size: 9, weight: .bold)).padding(.horizontal, 3).background(Color.white.opacity(0.08)).cornerRadius(3)
                         }
+                        .frame(height: 13)
                         Slider(value: Binding(get: { eng.rodeDsp.compRatio }, set: { v in eng.updateRodeParam { $0.compRatio = (v * 10).rounded() / 10 } }), in: 1.5...4.5).controlSize(.mini)
                     }
                 }
@@ -4575,6 +4696,7 @@ struct RodeDSPDrawerView: View {
             }
             .padding(.horizontal, 10).padding(.bottom, 9)
         }
+        .fixedSize(horizontal: false, vertical: true)
         .background(Color.black.opacity(0.32))
     }
 
@@ -4591,21 +4713,28 @@ struct RodeDSPDrawerView: View {
     private func dspCard<Content: View>(title: String, statusBadge: (String, Color)? = nil, enabled: Binding<Bool>, showToggle: Bool = true, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 4) {
-                Text(title).font(.system(size: 8.5, weight: .heavy, design: .monospaced)).foregroundColor(enabled.wrappedValue ? eng.theme.primary : .secondary)
+                Text(title)
+                    .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
+                    .foregroundColor(enabled.wrappedValue ? eng.theme.primary : .secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
                 if let (bTxt, bCol) = statusBadge {
                     HStack(spacing: 2.5) {
                         Circle().fill(bCol).frame(width: 5, height: 5)
-                        Text(bTxt).font(.system(size: 7.5, weight: .heavy, design: .monospaced)).foregroundColor(bCol)
+                        Text(bTxt).font(.system(size: 7.5, weight: .heavy, design: .monospaced)).foregroundColor(bCol).lineLimit(1)
                     }
-                    .padding(.horizontal, 4).padding(.vertical, 1)
+                    .frame(width: 50)
+                    .padding(.vertical, 1)
                     .background(bCol.opacity(0.16)).cornerRadius(3)
                 }
-                Spacer()
+                Spacer(minLength: 2)
                 if showToggle { Toggle("", isOn: enabled).labelsHidden().toggleStyle(.switch).controlSize(.mini) }
             }
+            .frame(height: 18)
             content().opacity(enabled.wrappedValue ? 1.0 : 0.42).disabled(!enabled.wrappedValue)
         }
-        .padding(8).frame(maxWidth: .infinity)
+        .padding(8)
+        .frame(maxWidth: .infinity, minHeight: 84, maxHeight: 84, alignment: .top)
         .background(Color.white.opacity(0.045))
         .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.08), lineWidth: 0.8))
         .cornerRadius(7)
@@ -4614,10 +4743,11 @@ struct RodeDSPDrawerView: View {
     private func dspSlider(label: String, valStr: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
         VStack(spacing: 1.5) {
             HStack {
-                Text(label).font(.system(size: 9)).foregroundColor(.secondary)
+                Text(label).font(.system(size: 9)).foregroundColor(.secondary).lineLimit(1)
                 Spacer()
-                Text(valStr).font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundColor(.primary)
+                Text(valStr).font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundColor(.primary).lineLimit(1)
             }
+            .frame(height: 13)
             Slider(value: value, in: range).controlSize(.mini)
         }
     }
@@ -5007,8 +5137,8 @@ final class MetersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         guard let scr = targetScreen else { return }
         let safeTop = scr.safeAreaInsets.top
         let hasNotch = safeTop > 0
-        let leftWing: CGFloat = 78
-        let rightWing: CGFloat = 86
+        let leftWing: CGFloat = 90
+        let rightWing: CGFloat = 90
         let notchGap: CGFloat
         let panelW: CGFloat
         let panelH: CGFloat
