@@ -286,6 +286,7 @@ final class StudioController: NSObject, ObservableObject, URLSessionWebSocketDel
     let singleLutFilterName = "Sony S-Cinetone (3D LUT)"
     let proMistFilterName = "Black Pro-Mist 1/4 (Halation)"
     let filmGrainFilterName = "Kodak 35mm Film Grain"
+    var isWindowVisible: (() -> Bool)?
 
     var lutPaths: [String: String] {
         let obsLutDir = "\(NSHomeDirectory())/Library/Application Support/obs-studio/LUTs"
@@ -498,7 +499,7 @@ final class StudioController: NSObject, ObservableObject, URLSessionWebSocketDel
     }
 
     private func requestPreviewFrame() {
-        guard obsConnected, showPreview, !previewInFlight else { return }
+        guard obsConnected, showPreview, !previewInFlight, (isWindowVisible?() ?? false) else { return }
         previewInFlight = true
         sendOBSRequest(type: "GetSourceScreenshot", data: [
             "sourceName": "Сцена",
@@ -3281,6 +3282,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
 
         ctrl.onAlwaysOnTopChanged = { [weak self] enabled in
             self?.applyAlwaysOnTop(enabled)
+        }
+        ctrl.isWindowVisible = { [weak self] in
+            guard let w = self?.window else { return false }
+            return w.isVisible && w.occlusionState.contains(.visible)
         }
         applyAlwaysOnTop(ctrl.alwaysOnTop)
 
